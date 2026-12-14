@@ -1,0 +1,1414 @@
+use crate::color::{analyze_image_file, format_bytes};
+use crate::models::{Asset, AssetUpdatePayload, Collection, SyncInfo, VaultState};
+use chrono::Local;
+use rusqlite::{params, Connection, Result};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+pub struct VaultDb {
+    pub vault_dir: PathBuf,
+    pub seed_dir: Option<PathBuf>,
+    pub conn: Connection,
+}
+
+impl VaultDb {
+    pub fn open(vault_dir: PathBuf, seed_dir: Option<PathBuf>) -> Result<Self> {
+        fs::create_dir_all(vault_dir.join("assets")).ok();
+        let db_path = vault_dir.join("vault.db");
+        let conn = Connection::open(db_path)?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS assets (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                seed_url TEXT,
+                notes TEXT NOT NULL DEFAULT '',
+                url TEXT NOT NULL DEFAULT '',
+                dimensions TEXT NOT NULL DEFAULT '',
+                size_label TEXT NOT NULL DEFAULT '',
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                asset_type TEXT NOT NULL DEFAULT 'JPG',
+                duration TEXT,
+                imported TEXT NOT NULL,
+                rating INTEGER NOT NULL DEFAULT 0,
+                folder TEXT NOT NULL DEFAULT 'Architecture',
+                collection_group TEXT NOT NULL DEFAULT 'Inspiration',
+                colors_json TEXT NOT NULL DEFAULT '[]',
+                tone TEXT NOT NULL DEFAULT 'blue',
+                height INTEGER NOT NULL DEFAULT 220,
+                bookmarked INTEGER NOT NULL DEFAULT 0,
+                trashed INTEGER NOT NULL DEFAULT 0,
+                sha256 TEXT NOT NULL DEFAULT '',
+                sort_index INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS asset_tags (
+                asset_id TEXT NOT NULL,
+                tag TEXT NOT NULL,
+                PRIMARY KEY (asset_id, tag),
+                FOREIGN KEY (asset_id) REFERENCES assets(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS collections (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                parent TEXT,
+                icon TEXT NOT NULL DEFAULT 'folder',
+                sort_order INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            ",
+        )?;
+
+        let mut db = Self {
+            vault_dir,
+            seed_dir,
+            conn,
+        };
+        db.seed_defaults_if_empty()?;
+        Ok(db)
+    }
+
+    fn seed_defaults_if_empty(&mut self) -> Result<()> {
+        let col_count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM collections", [], |r| r.get(0))?;
+        if col_count == 0 {
+            let defaults = [
+                ("Design Files", "Design Files", None, "bezier-curve", 1),
+                ("Figma & Paper", "Figma & Paper", Some("Design Files"), "desktop", 2),
+                ("Vector SVGs", "Vector SVGs", Some("Design Files"), "tag", 3),
+                ("Motion Clips", "Motion Clips", Some("Design Files"), "play-fill", 4),
+                ("Inspiration", "Inspiration", None, "lightbulb", 5),
+                ("Photography", "Photography", Some("Inspiration"), "camera", 6),
+                ("Fashion", "Fashion", Some("Inspiration"), "t-shirt", 7),
+                ("3D Renders", "3D Renders", Some("Inspiration"), "cube", 8),
+                ("Architecture", "Architecture", Some("Inspiration"), "buildings", 9),
+                ("Illustration", "Illustration", None, "palette", 10),
+                ("UI Design", "UI Design", None, "desktop", 11),
+            ];
+            for (id, name, parent, icon, order) in defaults {
+                self.conn.execute(
+                    "INSERT INTO collections (id, name, parent, icon, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![id, name, parent, icon, order],
+                )?;
+            }
+        }
+
+        let seed_version: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'seed_version'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+
+        let asset_count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))?;
+
+        if seed_version.as_deref() != Some("editorial_v2") {
+            let legacy_ids = [
+                "col1_1", "col2_1", "col3_1", "col4_1",
+                "col1_2", "col2_2", "col3_2", "col4_2",
+                "col1_3", "col2_3", "col3_3", "col4_3",
+                "col2_4",
+            ];
+            let legacy_files = [
+                "col1_tile1.jpg", "col2_tile1.jpg", "col3_tile1.jpg", "col4_tile1.jpg",
+                "col1_tile2.jpg", "col2_tile2.jpg", "col3_tile2.jpg", "col4_tile2.jpg",
+                "col1_tile3.jpg", "col2_tile3.jpg", "col3_tile3.jpg", "col4_tile3.jpg",
+                "col2_tile4.jpg",
+            ];
+            let mut removed_legacy = 0usize;
+            for legacy_id in legacy_ids {
+                removed_legacy += self
+                    .conn
+                    .execute("DELETE FROM assets WHERE id = ?1", params![legacy_id])?;
+            }
+            let assets_dir = self.vault_dir.join("assets");
+            for file in legacy_files {
+                let p = assets_dir.join(file);
+                if p.exists() {
+                    fs::remove_file(p).ok();
+                }
+            }
+            if asset_count == 0 || removed_legacy > 0 {
+                self.seed_curated_assets()?;
+            }
+            self.conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('seed_version', 'editorial_v2')",
+                [],
+            )?;
+        } else if asset_count == 0 {
+            self.seed_curated_assets()?;
+        }
+
+        let theme_exists: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM settings WHERE key = 'theme'",
+            [],
+            |r| r.get(0),
+        )?;
+        if theme_exists == 0 {
+            self.conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('theme', 'dark')",
+                [],
+            )?;
+        }
+
+        Ok(())
+    }
+
+    fn seed_curated_assets(&mut self) -> Result<()> {
+        struct SeedRow<'a> {
+            id: &'a str,
+            seed_file: &'a str,
+            title: &'a str,
+            filename: &'a str,
+            notes: &'a str,
+            url: &'a str,
+            dimensions: &'a str,
+            size_label: &'a str,
+            size_bytes: u64,
+            asset_type: &'a str,
+            duration: Option<&'a str>,
+            imported: &'a str,
+            rating: i32,
+            folder: &'a str,
+            collection_group: &'a str,
+            tags: &'a [&'a str],
+            colors: &'a [&'a str],
+            tone: &'a str,
+            height: i32,
+            bookmarked: bool,
+        }
+
+        let seeds = [
+            SeedRow {
+                id: "ed_01",
+                seed_file: "editorial_01.jpg",
+                title: "Curved white atrium",
+                filename: "curved-white-atrium.jpg",
+                notes: "Sculptural white curved ribbons opening into a crisp cerulean sky.",
+                url: "unsplash.com/photos/1518005020951",
+                dimensions: "1080×1378",
+                size_label: "236 KB",
+                size_bytes: 241_669,
+                asset_type: "JPG",
+                duration: None,
+                imported: "2026/12/14 11:42",
+                rating: 5,
+                folder: "Architecture",
+                collection_group: "Inspiration",
+                tags: &["Editorial", "Architecture", "Minimal"],
+                colors: &["#6DB8DF", "#5682AF", "#98CEE7", "#385783", "#253E69", "#0F080F"],
+                tone: "blue",
+                height: 276,
+                bookmarked: true,
+            },
+            SeedRow {
+                id: "ed_02",
+                seed_file: "editorial_02.jpg",
+                title: "Cantilevered white museum",
+                filename: "cantilevered-museum.jpg",
+                notes: "Sharp white tiled volume cantilevered above a glazed triangular facade.",
+                url: "unsplash.com/photos/1487958449943",
+                dimensions: "1080×720",
+                size_label: "118 KB",
+                size_bytes: 120_778,
+                asset_type: "JPG",
+                duration: None,
+                imported: "2026/12/14 10:18",
+                rating: 5,
+                folder: "Architecture",
+                collection_group: "Inspiration",
+                tags: &["Editorial", "Architecture", "Modernist"],
+                colors: &["#F6F7F9", "#DEE5EB", "#AEBBC6", "#C8D3DE", "#87959F", "#59646A"],
+                tone: "concrete",
+                height: 166,
+                bookmarked: false,
+            },
+            SeedRow {
+                id: "ed_03",
+                seed_file: "editorial_03.jpg",
+                title: "Arc lamp dining alcove",
+                filename: "arc-lamp-alcove.jpg",
+                notes: "Sunlit white timber nook with chrome arc lamp, oak table, and sheer linen drapes.",
+                url: "unsplash.com/photos/1519710164239",
+                dimensions: "1080×1620",
+                size_label: "209 KB",
+                size_bytes: 213_638,
+                asset_type: "JPG",
+                duration: None,
+                imported: "2026/12/13 19:05",
+                rating: 5,
+                folder: "Photography",
+                collection_group: "Inspiration",
+                tags: &["Editorial", "Interior", "Minimal"],
+                colors: &["#CBCBC9", "#B8B8B2", "#E0E0DF", "#A09E96", "#88887E", "#F4F4F4"],
+                tone: "concrete",
+                height: 296,
+                bookmarked: true,
+            },
+            SeedRow {
+                id: "ed_04",
+                seed_file: "editorial_04.jpg",
+                title: "Cobalt studio portrait",
+                filename: "cobalt-studio-portrait.jpg",
+                notes: "Minimalist editorial portrait lit with cool cobalt bounce and warm rim light.",
+                url: "unsplash.com/photos/1534528741775",
+                dimensions: "1080×1350",
+                size_label: "131 KB",
+                size_bytes: 134_560,
+                asset_type: "JPG",
+                duration: None,
+                imported: "2026/12/13 16:30",
+                rating: 5,
+                folder: "Fashion",
+                collection_group: "Inspiration",
+                tags: &["Editorial", "Portrait", "Studio"],
+                colors: &["#0E1D3E", "#9DA0E3", "#938AB3", "#242126", "#5370C6", "#C69780"],
+                tone: "blue",
+                height: 268,
+                bookmarked: false,
+            },
+            SeedRow {
+                id: "ed_05",
+                seed_file: "editorial_05.jpg",
+                title: "Matte black wall lamp",
+                filename: "matte-wall-lamp.jpg",
+                notes: "Quiet industrial sconce study framed against pale mineral plaster.",
+                url: "unsplash.com/photos/1494438639946",
+                dimensions: "1080×723",
+                size_label: "101 KB",
+                size_bytes: 103_380,
+                asset_type: "JPG",
+                duration: None,
+                imported: "2026/12/13 14:12",
+                rating: 4,
+                folder: "Design Files",
+                collection_group: "Design Files",
+                tags: &["Editorial", "Object", "Minimal"],
+                colors: &["#ABB9AD", "#E8E8E6", "#94A499", "#CBD1CC", "#7D8B80", "#687269"],
+                tone: "concrete",
+                height: 164,
+                bookmarked: false,
+            },
+            SeedRow {
+                id: "ed_06",
+                seed_file: "editorial_06.jpg",
+                title: "Charcoal knit portrait",
+                filename: "charcoal-knit-portrait.jpg",
+                notes: "Stark low-key studio portrait in heavy charcoal wool against obsidian black.",
+                url: "unsplash.com/photos/1506794778202",
+                dimensions: "1080×1620",
+                size_label: "377 KB",
+                size_bytes: 386_398,
+                asset_type: "JPG",
+                duration: None,
+                imported: "2026/12/12 21:04",
+                rating: 5,
+                folder: "Photography",
+                collection_group: "Inspiration",
+                tags: &["Editorial", "Monochrome", "Portrait"],
+                colors: &["#060505", "#262622", "#373833", "#7F533F", "#543523", "#9C6A55"],
+                tone: "concrete",
+                height: 296,
+                bookmarked: true,
+            },
+            SeedRow {
+                id: "ed_07",
+                seed_file: "editorial_07.jpg",
+                title: "Cathedral coat editorial",
+                filename: "cathedral-coat.jpg",
+                notes: "Tailored pale wool overcoat photographed before gothic limestone spires.",
+                url: "unsplash.com/photos/1539109136881",
+                dimensions: "1080×1620",
+                size_label: "327 KB",
+                size_bytes: 334_493,
+                asset_type: "JPG",
+                duration: None,
+                imported: "2026/12/12 18:19",
+                rating: 4,
+                folder: "Fashion",
+                collection_group: "Inspiration",
+                tags: &["Editorial", "Fashion", "Outerwear"],
+                colors: &["#B8CEE1", "#504235", "#888281", "#9B9A9C", "#D2E3F2", "#7D716A"],
+                tone: "blue",
+                height: 286,
+                bookmarked: false,
+            },
+            SeedRow {
+                id: "ed_08",
+                seed_file: "editorial_08.jpg",
+                title: "Bauhaus print salon",
+                filename: "bauhaus-print-salon.jpg",
+                notes: "Minimalist salon pairing a geometric print, brass floor lamp, and sculptural chair.",
+                url: "unsplash.com/photos/1586023492125",
+                dimensions: "1080×953",
+                size_label: "132 KB",
+                size_bytes: 135_021,
+                asset_type: "JPG",
+                duration: None,
+                imported: "2026/12/12 15:40",
+                rating: 5,
+                folder: "Architecture",
+                collection_group: "Inspiration",
+                tags: &["Editorial", "Interior", "Furniture"],
+                colors: &["#242421", "#DFE1E3", "#B8B4B0", "#CECCCC", "#695240", "#0C0E0D"],
+                tone: "concrete",
+                height: 214,
+                bookmarked: false,
+            },
+            SeedRow {
+                id: "ed_09",
+                seed_file: "editorial_09.jpg",
+                title: "Teal sky lookbook",
+                filename: "teal-sky-lookbook.jpg",
+                notes: "High-contrast outdoor fashion editorial framed against deep cyan sky.",
+                url: "unsplash.com/photos/1529139574466",
+                dimensions: "1080×1620",
+                size_label: "208 KB",
+                size_bytes: 212_774,
+                asset_type: "JPG",
+                duration: None,
+                imported: "2026/12/11 19:22",
+                rating: 4,
+                folder: "Fashion",
+                collection_group: "Inspiration",
+                tags: &["Editorial", "Fashion", "Lookbook"],
+                colors: &["#0D0B0C", "#015667", "#251C1E", "#016E7D", "#E20112", "#52221E"],
+                tone: "concrete",
+                height: 286,
+                bookmarked: false,
+            },
+            SeedRow {
+                id: "ed_10",
+                seed_file: "editorial_10.jpg",
+                title: "Twilight glass pavilion",
+                filename: "twilight-pavilion.jpg",
+                notes: "Modernist timber-and-glass residence glowing warmly at blue hour.",
+                url: "unsplash.com/photos/1600585154340",
+                dimensions: "1080×720",
+                size_label: "210 KB",
+                size_bytes: 215_529,
+                asset_type: "JPG",
+                duration: None,
+                imported: "2026/12/11 14:11",
+                rating: 5,
+                folder: "Architecture",
+                collection_group: "Inspiration",
+                tags: &["Editorial", "Architecture", "Twilight"],
+                colors: &["#20261F", "#373A3E", "#0D0E0F", "#4F586B", "#656F83", "#9FACCD"],
+                tone: "concrete",
+                height: 166,
+                bookmarked: true,
+            },
+            SeedRow {
+                id: "ed_11",
+                seed_file: "editorial_11.jpg",
+                title: "Hand-thrown stoneware",
+                filename: "hand-thrown-stoneware.jpg",
+                notes: "Matte glazed ceramic plates stacked on weathered studio oak.",
+                url: "unsplash.com/photos/1578749556568",
+                dimensions: "1080×720",
+                size_label: "151 KB",
+                size_bytes: 154_500,
+                asset_type: "JPG",
+                duration: None,
+                imported: "2026/12/10 17:55",
+                rating: 4,
+                folder: "Photography",
+                collection_group: "Inspiration",
+                tags: &["Editorial", "Still Life", "Ceramic"],
+                colors: &["#201F20", "#9D7E6C", "#866858", "#3E3A38", "#FBF7F6", "#B3CAE3"],
+                tone: "concrete",
+                height: 166,
+                bookmarked: false,
+            },
+            SeedRow {
+                id: "ed_12",
+                seed_file: "editorial_12.jpg",
+                title: "Monochrome steel towers",
+                filename: "monochrome-towers.jpg",
+                notes: "Dramatic upward perspective of dark glass skyscrapers meeting overcast daylight.",
+                url: "unsplash.com/photos/1486406146926",
+                dimensions: "1080×720",
+                size_label: "190 KB",
+                size_bytes: 194_849,
+                asset_type: "JPG",
+                duration: None,
+                imported: "2026/12/10 13:04",
+                rating: 5,
+                folder: "Architecture",
+                collection_group: "Inspiration",
+                tags: &["Editorial", "Architecture", "Monochrome"],
+                colors: &["#E1E9F5", "#0C0F11", "#1F2125", "#39424E", "#6B809B", "#C7D2E1"],
+                tone: "concrete",
+                height: 170,
+                bookmarked: false,
+            },
+            SeedRow {
+                id: "ed_13",
+                seed_file: "editorial_13.jpg",
+                title: "Suspended linen archive",
+                filename: "suspended-linen.jpg",
+                notes: "Minimalist hanging garment rail in neutral cotton, sand, and charcoal tones.",
+                url: "unsplash.com/photos/1490481651871",
+                dimensions: "1080×720",
+                size_label: "95 KB",
+                size_bytes: 96_787,
+                asset_type: "JPG",
+                duration: None,
+                imported: "2026/12/09 16:30",
+                rating: 4,
+                folder: "Fashion",
+                collection_group: "Inspiration",
+                tags: &["Editorial", "Fashion", "Textiles"],
+                colors: &["#E7E2DD", "#D2CBC5", "#F9F7F3", "#261D21", "#878185", "#B6AEAD"],
+                tone: "concrete",
+                height: 162,
+                bookmarked: false,
+            },
+            SeedRow {
+                id: "ed_14",
+                seed_file: "editorial_14.jpg",
+                title: "Quiet studio corner",
+                filename: "quiet-studio-corner.jpg",
+                notes: "Minimalist living room study with soft gray wall, matte black lamp, and greenery.",
+                url: "unsplash.com/photos/1513694203232",
+                dimensions: "1080×721",
+                size_label: "93 KB",
+                size_bytes: 94_830,
+                asset_type: "JPG",
+                duration: None,
+                imported: "2026/12/09 11:20",
+                rating: 4,
+                folder: "Architecture",
+                collection_group: "Inspiration",
+                tags: &["Editorial", "Interior", "Minimal"],
+                colors: &["#C9CDCD", "#B1B5B4", "#DBDFE4", "#9D9D9A", "#050C12", "#828481"],
+                tone: "concrete",
+                height: 168,
+                bookmarked: false,
+            },
+            SeedRow {
+                id: "ed_15",
+                seed_file: "editorial_15.jpg",
+                title: "Warm concrete lounge",
+                filename: "warm-concrete-lounge.jpg",
+                notes: "Architectural concrete and warm oak lounge illuminated by clerestory glazing.",
+                url: "unsplash.com/photos/1618221195710",
+                dimensions: "1080×570",
+                size_label: "148 KB",
+                size_bytes: 151_562,
+                asset_type: "JPG",
+                duration: None,
+                imported: "2026/12/08 18:45",
+                rating: 5,
+                folder: "Architecture",
+                collection_group: "Inspiration",
+                tags: &["Editorial", "Architecture", "Interior"],
+                colors: &["#806A50", "#695540", "#524334", "#B9AD9D", "#CEC6B7", "#28281F"],
+                tone: "warm",
+                height: 152,
+                bookmarked: false,
+            },
+            SeedRow {
+                id: "ed_16",
+                seed_file: "editorial_16.jpg",
+                title: "Morning reading flatlay",
+                filename: "morning-reading.jpg",
+                notes: "Overhead editorial still life with open paperback, tortoise frames, and espresso.",
+                url: "unsplash.com/photos/1544716278",
+                dimensions: "1080×810",
+                size_label: "88 KB",
+                size_bytes: 90_056,
+                asset_type: "JPG",
+                duration: None,
+                imported: "2026/12/08 09:15",
+                rating: 4,
+                folder: "Design Files",
+                collection_group: "Design Files",
+                tags: &["Editorial", "Still Life", "Print"],
+                colors: &["#D2CDD2", "#B9AFB0", "#9C8882", "#836D69", "#B2856A", "#9C6D52"],
+                tone: "concrete",
+                height: 184,
+                bookmarked: false,
+            },
+        ];
+
+        let assets_dir = self.vault_dir.join("assets");
+        for (idx, s) in seeds.iter().enumerate() {
+            let dest = assets_dir.join(s.seed_file);
+            if !dest.exists() {
+                if let Some(seed_root) = &self.seed_dir {
+                    let src = seed_root.join(s.seed_file);
+                    if src.exists() {
+                        fs::copy(&src, &dest).ok();
+                    }
+                }
+            }
+            let colors_json = serde_json::to_string(s.colors).unwrap_or_else(|_| "[]".into());
+            let file_path_str = dest.to_string_lossy().to_string();
+            let seed_url = format!("/seed-assets/{}", s.seed_file);
+
+            self.conn.execute(
+                "INSERT OR IGNORE INTO assets (
+                    id, title, filename, file_path, seed_url, notes, url, dimensions,
+                    size_label, size_bytes, asset_type, duration, imported, rating,
+                    folder, collection_group, colors_json, tone, height, bookmarked,
+                    trashed, sha256, sort_index
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                    ?9, ?10, ?11, ?12, ?13, ?14,
+                    ?15, ?16, ?17, ?18, ?19, ?20,
+                    0, '', ?21
+                )",
+                params![
+                    s.id,
+                    s.title,
+                    s.filename,
+                    file_path_str,
+                    seed_url,
+                    s.notes,
+                    s.url,
+                    s.dimensions,
+                    s.size_label,
+                    s.size_bytes as i64,
+                    s.asset_type,
+                    s.duration,
+                    s.imported,
+                    s.rating,
+                    s.folder,
+                    s.collection_group,
+                    colors_json,
+                    s.tone,
+                    s.height,
+                    if s.bookmarked { 1 } else { 0 },
+                    idx as i32
+                ],
+            )?;
+
+            for tag in s.tags {
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO asset_tags (asset_id, tag) VALUES (?1, ?2)",
+                    params![s.id, tag],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load_state(&self) -> Result<VaultState> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, filename, file_path, seed_url, notes, url, dimensions,
+                    size_label, size_bytes, asset_type, duration, imported, rating,
+                    folder, collection_group, colors_json, tone, height, bookmarked,
+                    trashed, sha256
+             FROM assets
+             ORDER BY sort_index ASC, imported DESC",
+        )?;
+
+        let asset_rows = stmt.query_map([], |row| {
+            let colors_json: String = row.get(16)?;
+            let colors: Vec<String> = serde_json::from_str(&colors_json).unwrap_or_default();
+            Ok(Asset {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                filename: row.get(2)?,
+                file_path: row.get(3)?,
+                seed_url: row.get(4)?,
+                notes: row.get(5)?,
+                url: row.get(6)?,
+                dimensions: row.get(7)?,
+                size: row.get(8)?,
+                size_bytes: row.get::<_, i64>(9)? as u64,
+                asset_type: row.get(10)?,
+                duration: row.get(11)?,
+                imported: row.get(12)?,
+                rating: row.get(13)?,
+                folder: row.get(14)?,
+                collection_group: row.get(15)?,
+                tags: Vec::new(),
+                colors,
+                tone: row.get(17)?,
+                height: row.get(18)?,
+                bookmarked: row.get::<_, i32>(19)? != 0,
+                trashed: row.get::<_, i32>(20)? != 0,
+                sha256: row.get(21)?,
+            })
+        })?;
+
+        let mut assets = Vec::new();
+        for a in asset_rows {
+            let mut asset = a?;
+            asset.tags = self.get_tags_for_asset(&asset.id)?;
+            assets.push(asset);
+        }
+
+        let mut cstmt = self.conn.prepare(
+            "SELECT id, name, parent, icon, sort_order FROM collections ORDER BY sort_order ASC, name ASC",
+        )?;
+        let collections: Vec<Collection> = cstmt
+            .query_map([], |row| {
+                Ok(Collection {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    parent: row.get(2)?,
+                    icon: row.get(3)?,
+                    sort_order: row.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>>>()?;
+
+        let theme: String = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'theme'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| "dark".into());
+
+        let vault_path_str = self.vault_dir.to_string_lossy().to_string();
+        let is_google_drive = vault_path_str.to_lowercase().contains("google");
+        let detected_drive_path = detect_google_drive_root().map(|p| p.to_string_lossy().to_string());
+
+        let total_assets = assets.iter().filter(|a| !a.trashed).count();
+
+        Ok(VaultState {
+            assets,
+            collections,
+            sync: SyncInfo {
+                vault_path: vault_path_str,
+                is_google_drive,
+                detected_drive_path,
+                last_synced_label: "Just now".into(),
+                total_assets,
+            },
+            theme,
+        })
+    }
+
+    fn get_tags_for_asset(&self, asset_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT tag FROM asset_tags WHERE asset_id = ?1 ORDER BY rowid ASC")?;
+        let rows = stmt.query_map([asset_id], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    pub fn import_file(&mut self, src_path: &Path, folder: &str) -> std::result::Result<Asset, String> {
+        if !src_path.exists() {
+            return Err(format!("File not found: {}", src_path.display()));
+        }
+
+        let bytes = fs::read(src_path).map_err(|e| format!("Failed reading file: {e}"))?;
+        let size_bytes = bytes.len() as u64;
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let sha256 = format!("{:x}", hasher.finalize());
+
+        let orig_name = src_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("asset.bin")
+            .to_string();
+        let ext = src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("FILE")
+            .to_uppercase();
+        let stem = src_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled")
+            .replace(['-', '_'], " ");
+        let title = capitalize_first(&stem);
+
+        let id = format!("asset_{}", &Uuid::new_v4().to_string()[..8]);
+        let stored_name = format!("{}_{}", id, orig_name);
+        let dest_path = self.vault_dir.join("assets").join(&stored_name);
+        fs::write(&dest_path, &bytes).map_err(|e| format!("Failed saving asset into vault: {e}"))?;
+
+        let analysis = analyze_image_file(&dest_path, &ext);
+        let imported = Local::now().format("%Y/%m/%d %H:%M").to_string();
+        let size_label = format_bytes(size_bytes);
+        let colors_json =
+            serde_json::to_string(&analysis.colors).unwrap_or_else(|_| "[]".into());
+        let file_path_str = dest_path.to_string_lossy().to_string();
+        let min_sort: i32 = self
+            .conn
+            .query_row("SELECT COALESCE(MIN(sort_index), 0) - 1 FROM assets", [], |r| r.get(0))
+            .unwrap_or(-1);
+
+        let group: String = if folder.is_empty() {
+            String::new()
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT COALESCE(parent, name) FROM collections WHERE name = ?1 OR id = ?1",
+                    params![folder],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap_or_else(|_| folder.to_string())
+        };
+
+        self.conn
+            .execute(
+                "INSERT INTO assets (
+                    id, title, filename, file_path, seed_url, notes, url, dimensions,
+                    size_label, size_bytes, asset_type, duration, imported, rating,
+                    folder, collection_group, colors_json, tone, height, bookmarked,
+                    trashed, sha256, sort_index
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, NULL, '', '', ?5,
+                    ?6, ?7, ?8, NULL, ?9, 4,
+                    ?10, ?11, ?12, ?13, ?14, 0,
+                    0, ?15, ?16
+                )",
+                params![
+                    id,
+                    title,
+                    orig_name,
+                    file_path_str,
+                    analysis.dimensions,
+                    size_label,
+                    size_bytes as i64,
+                    ext,
+                    imported,
+                    folder,
+                    group,
+                    colors_json,
+                    analysis.tone,
+                    analysis.card_height,
+                    sha256,
+                    min_sort
+                ],
+            )
+            .map_err(|e| format!("DB insert failed: {e}"))?;
+
+        let mut tags = Vec::new();
+        if !folder.is_empty() {
+            let default_tag = folder.to_string();
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO asset_tags (asset_id, tag) VALUES (?1, ?2)",
+                    params![id, default_tag],
+                )
+                .ok();
+            tags.push(default_tag);
+        }
+
+        Ok(Asset {
+            id,
+            title,
+            filename: orig_name,
+            file_path: file_path_str,
+            seed_url: None,
+            notes: String::new(),
+            url: String::new(),
+            dimensions: analysis.dimensions,
+            size: size_label,
+            size_bytes,
+            asset_type: ext,
+            duration: None,
+            imported,
+            rating: 4,
+            folder: folder.to_string(),
+            collection_group: group,
+            tags,
+            colors: analysis.colors,
+            tone: analysis.tone,
+            height: analysis.card_height,
+            bookmarked: false,
+            trashed: false,
+            sha256,
+        })
+    }
+
+    pub fn import_bytes(
+        &mut self,
+        bytes: &[u8],
+        orig_name: &str,
+        ext_upper: &str,
+        custom_title: Option<&str>,
+        custom_notes: Option<&str>,
+        source_url: Option<&str>,
+        poster_bytes: Option<&[u8]>,
+        folder: &str,
+        extra_tags: &[String],
+    ) -> std::result::Result<(Asset, bool), String> {
+        let size_bytes = bytes.len() as u64;
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let sha256 = format!("{:x}", hasher.finalize());
+
+        // Duplicate guard: check non-trashed SHA-256 or identical source_url
+        if let Ok(existing_id) = self.conn.query_row(
+            "SELECT id FROM assets WHERE trashed = 0 AND (sha256 = ?1 OR (?2 != '' AND url = ?2)) LIMIT 1",
+            params![sha256, source_url.unwrap_or("")],
+            |r| r.get::<_, String>(0),
+        ) {
+            if let Ok(state) = self.load_state() {
+                if let Some(found) = state.assets.into_iter().find(|a| a.id == existing_id) {
+                    return Ok((found, true));
+                }
+            }
+        }
+
+        let safe_name: String = orig_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '-' })
+            .collect();
+        let safe_name = if safe_name.is_empty() {
+            format!("capture.{}", ext_upper.to_lowercase())
+        } else {
+            safe_name
+        };
+
+        let id = format!("asset_{}", &Uuid::new_v4().to_string()[..8]);
+        let stored_name = format!("{}_{}", id, safe_name);
+        let dest_path = self.vault_dir.join("assets").join(&stored_name);
+        fs::write(&dest_path, bytes).map_err(|e| format!("Failed saving asset into vault: {e}"))?;
+
+        let analysis = if let Some(pbytes) = poster_bytes {
+            let tmp_poster = self.vault_dir.join("assets").join(format!("{}_poster.img", id));
+            let res = if fs::write(&tmp_poster, pbytes).is_ok() {
+                let a = analyze_image_file(&tmp_poster, "WEBP");
+                let _ = fs::remove_file(&tmp_poster);
+                a
+            } else {
+                analyze_image_file(&dest_path, ext_upper)
+            };
+            res
+        } else {
+            analyze_image_file(&dest_path, ext_upper)
+        };
+
+        let stem = Path::new(&safe_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled")
+            .replace(['-', '_'], " ");
+        let title = custom_title
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| capitalize_first(&stem));
+        let notes = custom_notes.unwrap_or("").trim().to_string();
+        let url_str = source_url.unwrap_or("").trim().to_string();
+        let duration: Option<String> = if matches!(ext_upper, "MP4" | "MOV" | "WEBM") {
+            Some("VIDEO".into())
+        } else {
+            None
+        };
+
+        let imported = Local::now().format("%Y/%m/%d %H:%M").to_string();
+        let size_label = format_bytes(size_bytes);
+        let colors_json =
+            serde_json::to_string(&analysis.colors).unwrap_or_else(|_| "[]".into());
+        let file_path_str = dest_path.to_string_lossy().to_string();
+        let min_sort: i32 = self
+            .conn
+            .query_row("SELECT COALESCE(MIN(sort_index), 0) - 1 FROM assets", [], |r| r.get(0))
+            .unwrap_or(-1);
+
+        let group: String = if folder.is_empty() {
+            String::new()
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT COALESCE(parent, name) FROM collections WHERE name = ?1 OR id = ?1",
+                    params![folder],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap_or_else(|_| folder.to_string())
+        };
+
+        self.conn
+            .execute(
+                "INSERT INTO assets (
+                    id, title, filename, file_path, seed_url, notes, url, dimensions,
+                    size_label, size_bytes, asset_type, duration, imported, rating,
+                    folder, collection_group, colors_json, tone, height, bookmarked,
+                    trashed, sha256, sort_index
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7,
+                    ?8, ?9, ?10, ?11, ?12, 4,
+                    ?13, ?14, ?15, ?16, ?17, 0,
+                    0, ?18, ?19
+                )",
+                params![
+                    id,
+                    title,
+                    safe_name,
+                    file_path_str,
+                    notes,
+                    url_str,
+                    analysis.dimensions,
+                    size_label,
+                    size_bytes as i64,
+                    ext_upper,
+                    duration,
+                    imported,
+                    folder,
+                    group,
+                    colors_json,
+                    analysis.tone,
+                    analysis.card_height,
+                    sha256,
+                    min_sort
+                ],
+            )
+            .map_err(|e| format!("DB insert failed: {e}"))?;
+
+        let mut tags = Vec::new();
+        for raw_tag in extra_tags {
+            let clean = raw_tag.trim();
+            if !clean.is_empty() && !tags.iter().any(|t: &String| t.eq_ignore_ascii_case(clean)) {
+                self.conn
+                    .execute(
+                        "INSERT OR IGNORE INTO asset_tags (asset_id, tag) VALUES (?1, ?2)",
+                        params![id, clean],
+                    )
+                    .ok();
+                tags.push(clean.to_string());
+            }
+        }
+
+        Ok((
+            Asset {
+                id,
+                title,
+                filename: safe_name,
+                file_path: file_path_str,
+                seed_url: None,
+                notes,
+                url: url_str,
+                dimensions: analysis.dimensions,
+                size: size_label,
+                size_bytes,
+                asset_type: ext_upper.to_string(),
+                duration,
+                imported,
+                rating: 4,
+                folder: folder.to_string(),
+                collection_group: group,
+                tags,
+                colors: analysis.colors,
+                tone: analysis.tone,
+                height: analysis.card_height,
+                bookmarked: false,
+                trashed: false,
+                sha256,
+            },
+            false,
+        ))
+    }
+
+    pub fn update_asset(&mut self, payload: &AssetUpdatePayload) -> Result<()> {
+        if let Some(title) = &payload.title {
+            self.conn.execute(
+                "UPDATE assets SET title = ?1 WHERE id = ?2",
+                params![title, payload.id],
+            )?;
+        }
+        if let Some(notes) = &payload.notes {
+            self.conn.execute(
+                "UPDATE assets SET notes = ?1 WHERE id = ?2",
+                params![notes, payload.id],
+            )?;
+        }
+        if let Some(url) = &payload.url {
+            self.conn.execute(
+                "UPDATE assets SET url = ?1 WHERE id = ?2",
+                params![url, payload.id],
+            )?;
+        }
+        if let Some(rating) = payload.rating {
+            self.conn.execute(
+                "UPDATE assets SET rating = ?1 WHERE id = ?2",
+                params![rating.clamp(0, 5), payload.id],
+            )?;
+        }
+        if let Some(folder) = &payload.folder {
+            let resolved_group: String = if let Some(group) = &payload.collection_group {
+                group.clone()
+            } else if folder.is_empty() {
+                String::new()
+            } else {
+                self.conn
+                    .query_row(
+                        "SELECT COALESCE(parent, name) FROM collections WHERE name = ?1 OR id = ?1",
+                        params![folder],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .unwrap_or_else(|_| folder.clone())
+            };
+            self.conn.execute(
+                "UPDATE assets SET folder = ?1, collection_group = ?2 WHERE id = ?3",
+                params![folder, resolved_group, payload.id],
+            )?;
+        } else if let Some(group) = &payload.collection_group {
+            self.conn.execute(
+                "UPDATE assets SET collection_group = ?1 WHERE id = ?2",
+                params![group, payload.id],
+            )?;
+        }
+        if let Some(bookmarked) = payload.bookmarked {
+            self.conn.execute(
+                "UPDATE assets SET bookmarked = ?1 WHERE id = ?2",
+                params![if bookmarked { 1 } else { 0 }, payload.id],
+            )?;
+        }
+        if let Some(trashed) = payload.trashed {
+            self.conn.execute(
+                "UPDATE assets SET trashed = ?1 WHERE id = ?2",
+                params![if trashed { 1 } else { 0 }, payload.id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn add_tag(&mut self, asset_id: &str, tag: &str) -> Result<Vec<String>> {
+        let clean = tag.trim().trim_start_matches('#');
+        if !clean.is_empty() {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO asset_tags (asset_id, tag) VALUES (?1, ?2)",
+                params![asset_id, clean],
+            )?;
+        }
+        self.get_tags_for_asset(asset_id)
+    }
+
+    pub fn remove_tag(&mut self, asset_id: &str, tag: &str) -> Result<Vec<String>> {
+        self.conn.execute(
+            "DELETE FROM asset_tags WHERE asset_id = ?1 AND tag = ?2",
+            params![asset_id, tag],
+        )?;
+        self.get_tags_for_asset(asset_id)
+    }
+
+    pub fn create_collection(
+        &mut self,
+        name: &str,
+        parent: Option<String>,
+        icon: Option<String>,
+    ) -> Result<Collection> {
+        let clean = name.trim();
+        let id = clean.to_string();
+        let next_order: i32 = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(sort_order), 0) + 1 FROM collections", [], |r| r.get(0))
+            .unwrap_or(10);
+        let icon_name = icon.unwrap_or_else(|| "cube".into());
+        self.conn.execute(
+            "INSERT OR REPLACE INTO collections (id, name, parent, icon, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, clean, parent, icon_name, next_order],
+        )?;
+        Ok(Collection {
+            id,
+            name: clean.to_string(),
+            parent,
+            icon: icon_name,
+            sort_order: next_order,
+        })
+    }
+
+    pub fn rename_collection(&mut self, old_id: &str, new_name: &str) -> Result<Collection> {
+        let clean = new_name.trim();
+        let (parent, icon, sort_order): (Option<String>, String, i32) = self.conn.query_row(
+            "SELECT parent, icon, sort_order FROM collections WHERE id = ?1 OR name = ?1",
+            params![old_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+
+        if clean.is_empty() || clean == old_id {
+            return Ok(Collection {
+                id: old_id.to_string(),
+                name: old_id.to_string(),
+                parent,
+                icon,
+                sort_order,
+            });
+        }
+
+        self.conn.execute(
+            "UPDATE collections SET id = ?1, name = ?1 WHERE id = ?2 OR name = ?2",
+            params![clean, old_id],
+        )?;
+        self.conn.execute(
+            "UPDATE collections SET parent = ?1 WHERE parent = ?2",
+            params![clean, old_id],
+        )?;
+        self.conn.execute(
+            "UPDATE assets SET folder = ?1 WHERE folder = ?2",
+            params![clean, old_id],
+        )?;
+        self.conn.execute(
+            "UPDATE assets SET collection_group = ?1 WHERE collection_group = ?2",
+            params![clean, old_id],
+        )?;
+
+        Ok(Collection {
+            id: clean.to_string(),
+            name: clean.to_string(),
+            parent,
+            icon,
+            sort_order,
+        })
+    }
+
+    pub fn delete_collection(&mut self, id: &str) -> Result<()> {
+        let mut child_stmt = self
+            .conn
+            .prepare("SELECT id FROM collections WHERE parent = ?1")?;
+        let child_ids: Vec<String> = child_stmt
+            .query_map([id], |r| r.get(0))?
+            .collect::<Result<Vec<_>>>()?;
+        drop(child_stmt);
+
+        for cid in &child_ids {
+            self.conn.execute(
+                "UPDATE assets SET folder = '', collection_group = '' WHERE folder = ?1",
+                params![cid],
+            )?;
+            self.conn
+                .execute("DELETE FROM collections WHERE id = ?1", params![cid])?;
+        }
+
+        self.conn.execute(
+            "UPDATE assets SET folder = '', collection_group = '' WHERE folder = ?1 OR collection_group = ?1",
+            params![id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM collections WHERE id = ?1 OR name = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn reorder_collections(&mut self, ordered_ids: &[String]) -> Result<()> {
+        for (idx, id) in ordered_ids.iter().enumerate() {
+            self.conn.execute(
+                "UPDATE collections SET sort_order = ?1 WHERE id = ?2 OR name = ?2",
+                params![(idx + 1) as i32, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_asset_permanently(&mut self, asset_id: &str) -> Result<()> {
+        if let Some(path) = self.get_asset_path(asset_id) {
+            if asset_id.starts_with("asset_") && path.exists() {
+                fs::remove_file(path).ok();
+            }
+        }
+        self.conn
+            .execute("DELETE FROM assets WHERE id = ?1", params![asset_id])?;
+        Ok(())
+    }
+
+    pub fn empty_trash(&mut self) -> Result<usize> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, file_path FROM assets WHERE trashed = 1")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>>>()?;
+        drop(stmt);
+
+        for (id, file_path) in &rows {
+            if id.starts_with("asset_") {
+                let p = PathBuf::from(file_path);
+                if p.exists() {
+                    fs::remove_file(p).ok();
+                }
+            }
+        }
+        let deleted = self.conn.execute("DELETE FROM assets WHERE trashed = 1", [])?;
+        Ok(deleted)
+    }
+
+    pub fn set_theme(&mut self, theme: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('theme', ?1)",
+            params![theme],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_asset_path(&self, asset_id: &str) -> Option<PathBuf> {
+        self.conn
+            .query_row(
+                "SELECT file_path FROM assets WHERE id = ?1",
+                params![asset_id],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .map(PathBuf::from)
+    }
+
+    pub fn write_sync_manifest(&self) -> std::result::Result<String, String> {
+        let state = self.load_state().map_err(|e| e.to_string())?;
+        let manifest_path = self.vault_dir.join("kestrel-vault.json");
+        let payload = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
+        fs::write(&manifest_path, payload).map_err(|e| e.to_string())?;
+        Ok(Local::now().format("%H:%M:%S").to_string())
+    }
+}
+
+fn capitalize_first(input: &str) -> String {
+    let mut chars = input.chars();
+    match chars.next() {
+        None => "Untitled".into(),
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+    }
+}
+
+pub fn detect_google_drive_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let cloud_storage = home.join("Library").join("CloudStorage");
+    if let Ok(entries) = fs::read_dir(&cloud_storage) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("GoogleDrive") {
+                let my_drive = entry.path().join("My Drive");
+                if my_drive.exists() {
+                    return Some(my_drive.join("Kestrel Vault"));
+                }
+                return Some(entry.path().join("Kestrel Vault"));
+            }
+        }
+    }
+    let legacy = home.join("Google Drive");
+    if legacy.exists() {
+        return Some(legacy.join("Kestrel Vault"));
+    }
+    None
+}
+
+pub fn default_vault_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let config_file = home.join(".kestrel-vault-path");
+        if let Ok(saved) = fs::read_to_string(&config_file) {
+            let trimmed = saved.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        return home.join("Kestrel Vault");
+    }
+    PathBuf::from("./Kestrel Vault")
+}
+
+pub fn save_active_vault_dir(dir: &Path) {
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let config_file = home.join(".kestrel-vault-path");
+        fs::write(config_file, dir.to_string_lossy().as_bytes()).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+
+    #[test]
+    fn seeds_and_persists_tags_and_updates() {
+        let tmp = env::temp_dir().join(format!("kestrel_test_{}", Uuid::new_v4()));
+        let mut db = VaultDb::open(tmp.clone(), None).expect("open db");
+        let state = db.load_state().expect("load state");
+        assert_eq!(state.assets.len(), 16);
+        assert!(state.collections.len() >= 8);
+
+        let tags = db.add_tag("ed_01", "#Minimalist").expect("add tag");
+        assert!(tags.contains(&"Minimalist".to_string()));
+
+        let tags_after = db.remove_tag("ed_01", "Minimalist").expect("remove tag");
+        assert!(!tags_after.contains(&"Minimalist".to_string()));
+
+        db.update_asset(&AssetUpdatePayload {
+            id: "ed_01".into(),
+            title: Some("Updated Atrium".into()),
+            notes: None,
+            url: None,
+            rating: Some(5),
+            folder: None,
+            collection_group: None,
+            bookmarked: Some(false),
+            trashed: None,
+        })
+        .expect("update asset");
+
+        let refreshed = db.load_state().expect("reload");
+        let target = refreshed.assets.iter().find(|a| a.id == "ed_01").unwrap();
+        assert_eq!(target.title, "Updated Atrium");
+        assert_eq!(target.rating, 5);
+        assert!(!target.bookmarked);
+
+        // Verify rename, reorder, delete collection, and trash empty
+        let created = db
+            .create_collection("Moodboards", Some("Inspiration".into()), None)
+            .expect("create collection");
+        assert_eq!(created.name, "Moodboards");
+
+        let renamed = db
+            .rename_collection("Moodboards", "Editorial Boards")
+            .expect("rename collection");
+        assert_eq!(renamed.name, "Editorial Boards");
+
+        db.update_asset(&AssetUpdatePayload {
+            id: "ed_01".into(),
+            title: None,
+            notes: None,
+            url: None,
+            rating: None,
+            folder: Some("Editorial Boards".into()),
+            collection_group: None,
+            bookmarked: None,
+            trashed: None,
+        })
+        .expect("move to renamed collection");
+
+        db.delete_collection("Editorial Boards")
+            .expect("delete collection");
+        let after_del = db.load_state().expect("reload after delete");
+        let moved = after_del.assets.iter().find(|a| a.id == "ed_01").unwrap();
+        assert_eq!(moved.folder, "");
+
+        db.update_asset(&AssetUpdatePayload {
+            id: "ed_02".into(),
+            title: None,
+            notes: None,
+            url: None,
+            rating: None,
+            folder: None,
+            collection_group: None,
+            bookmarked: None,
+            trashed: Some(true),
+        })
+        .expect("trash asset");
+        let emptied = db.empty_trash().expect("empty trash");
+        assert_eq!(emptied, 1);
+
+        db.write_sync_manifest().expect("write manifest");
+        assert!(tmp.join("kestrel-vault.json").exists());
+
+        fs::remove_dir_all(tmp).ok();
+    }
+}
