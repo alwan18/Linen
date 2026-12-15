@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { PhIcon } from '../icons';
 import { resolveAssetSrc } from '../api/vault';
@@ -11,12 +11,11 @@ export interface CardMenuAnchor {
 }
 
 interface CardActionMenuProps {
-  menu: CardMenuAnchor;
+  menu: CardMenuAnchor | null;
   onClose: () => void;
   onCopyFile: (asset: Asset) => void;
   onDownload: (asset: Asset) => void;
   onInspect: (asset: Asset) => void;
-  onFindSimilarColor: (hex: string) => void;
   onMoveToTrash: (asset: Asset) => void;
   onRestore: (asset: Asset) => void;
   onDeletePermanently: (asset: Asset) => void;
@@ -27,6 +26,15 @@ interface MenuPos {
   top?: number;
   bottom?: number;
   origin: string;
+  enterY: number;
+}
+
+interface FollowPillState {
+  y: number;
+  h: number;
+  visible: boolean;
+  danger: boolean;
+  ready: boolean;
 }
 
 export function CardActionMenu({
@@ -35,20 +43,42 @@ export function CardActionMenu({
   onCopyFile,
   onDownload,
   onInspect,
-  onFindSimilarColor,
   onMoveToTrash,
   onRestore,
   onDeletePermanently,
 }: CardActionMenuProps) {
-  const { asset, anchorRect } = menu;
+  const [retained, setRetained] = useState<CardMenuAnchor | null>(menu);
+  const [isOpen, setIsOpen] = useState(false);
+  const [follow, setFollow] = useState<FollowPillState>({
+    y: 4,
+    h: 44,
+    visible: false,
+    danger: false,
+    ready: false,
+  });
   const menuRef = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<MenuPos | null>(null);
 
-  const hasHttpSource = /^https?:\/\//i.test(asset.url);
+  useEffect(() => {
+    if (menu) {
+      setRetained(menu);
+      setFollow((prev) => ({ ...prev, visible: false, ready: false }));
+      const raf = requestAnimationFrame(() => setIsOpen(true));
+      return () => cancelAnimationFrame(raf);
+    }
+    setIsOpen(false);
+    const timer = window.setTimeout(() => setRetained(null), 160);
+    return () => window.clearTimeout(timer);
+  }, [menu]);
 
-  useLayoutEffect(() => {
+  const activeMenu = menu || retained;
+  const asset = activeMenu?.asset ?? null;
+  const anchorRect = activeMenu?.anchorRect ?? null;
+  const hasHttpSource = asset ? /^https?:\/\//i.test(asset.url) : false;
+
+  const pos = useMemo<MenuPos | null>(() => {
+    if (!anchorRect || !asset) return null;
     const menuW = 248;
-    const estH = asset.trashed ? 248 : hasHttpSource ? 344 : 300;
+    const estH = asset.trashed ? 248 : hasHttpSource ? 300 : 256;
     const pad = 12;
     const gap = 8;
 
@@ -61,21 +91,23 @@ export function CardActionMenu({
     const openAbove = spaceAbove >= estH || spaceAbove > spaceBelow;
 
     if (openAbove) {
-      setPos({
+      return {
         left,
         bottom: window.innerHeight - anchorRect.top + gap,
         origin: 'bottom right',
-      });
-    } else {
-      setPos({
-        left,
-        top: anchorRect.bottom + gap,
-        origin: 'top right',
-      });
+        enterY: 6,
+      };
     }
-  }, [anchorRect, asset.trashed, hasHttpSource]);
+    return {
+      left,
+      top: anchorRect.bottom + gap,
+      origin: 'top right',
+      enterY: -6,
+    };
+  }, [anchorRect, asset, hasHttpSource]);
 
   useEffect(() => {
+    if (!menu) return;
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (menu.triggerEl && target && menu.triggerEl.contains(target)) {
@@ -102,29 +134,58 @@ export function CardActionMenu({
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('scroll', onScroll, true);
     };
-  }, [menu.triggerEl, onClose]);
+  }, [menu, onClose]);
 
-  if (!pos) return null;
+  if (!activeMenu || !asset || !pos) return null;
 
-  const dominantHex = asset.colors[0];
+  const handleRowEnter = (el: HTMLElement, danger = false) => {
+    const y = el.offsetTop;
+    const h = el.offsetHeight;
+    setFollow((prev) => {
+      if (!prev.visible) {
+        requestAnimationFrame(() => {
+          setFollow((cur) => (cur.visible ? { ...cur, ready: true } : cur));
+        });
+        return { y, h, visible: true, danger, ready: false };
+      }
+      return { y, h, visible: true, danger, ready: true };
+    });
+  };
 
   return createPortal(
     <div
       ref={menuRef}
-      className="card-action-menu"
+      className={`card-action-menu ${isOpen ? 'is-open' : 'is-closing'}`}
       role="menu"
       aria-label={`Actions for ${asset.title}`}
-      style={{
-        left: pos.left,
-        top: pos.top,
-        bottom: pos.bottom,
-        transformOrigin: pos.origin,
-      }}
+      aria-hidden={!isOpen}
+      onMouseLeave={() => setFollow((prev) => ({ ...prev, visible: false, ready: false }))}
+      style={
+        {
+          left: pos.left,
+          top: pos.top,
+          bottom: pos.bottom,
+          transformOrigin: pos.origin,
+          '--ss-enter-y': `${pos.enterY}px`,
+        } as React.CSSProperties
+      }
     >
+      <div
+        className={`menu-hover-follow ${follow.visible ? 'is-visible' : ''} ${follow.ready ? 'is-ready' : ''} ${follow.danger ? 'is-danger' : ''}`}
+        aria-hidden="true"
+        style={{
+          height: follow.h,
+          transform: `translate3d(0, ${follow.y}px, 0)`,
+        }}
+      />
+
       <button
         type="button"
         className="card-action-row"
         role="menuitem"
+        style={{ '--row-i': 0 } as React.CSSProperties}
+        onMouseEnter={(e) => handleRowEnter(e.currentTarget)}
+        onFocus={(e) => handleRowEnter(e.currentTarget)}
         onClick={() => {
           onClose();
           onDownload(asset);
@@ -138,6 +199,9 @@ export function CardActionMenu({
         type="button"
         className="card-action-row"
         role="menuitem"
+        style={{ '--row-i': 1 } as React.CSSProperties}
+        onMouseEnter={(e) => handleRowEnter(e.currentTarget)}
+        onFocus={(e) => handleRowEnter(e.currentTarget)}
         onClick={() => {
           onClose();
           onCopyFile(asset);
@@ -151,6 +215,9 @@ export function CardActionMenu({
         type="button"
         className="card-action-row"
         role="menuitem"
+        style={{ '--row-i': 2 } as React.CSSProperties}
+        onMouseEnter={(e) => handleRowEnter(e.currentTarget)}
+        onFocus={(e) => handleRowEnter(e.currentTarget)}
         onClick={() => {
           onClose();
           onInspect(asset);
@@ -160,21 +227,6 @@ export function CardActionMenu({
         <PhIcon name="sliders-horizontal" size={17} />
       </button>
 
-      {dominantHex && (
-        <button
-          type="button"
-          className="card-action-row"
-          role="menuitem"
-          onClick={() => {
-            onClose();
-            onFindSimilarColor(dominantHex);
-          }}
-        >
-          <span>Similar colors</span>
-          <PhIcon name="swatches" size={17} />
-        </button>
-      )}
-
       {hasHttpSource && (
         <a
           href={asset.url}
@@ -182,6 +234,9 @@ export function CardActionMenu({
           rel="noreferrer"
           className="card-action-row"
           role="menuitem"
+          style={{ '--row-i': 3 } as React.CSSProperties}
+          onMouseEnter={(e) => handleRowEnter(e.currentTarget)}
+          onFocus={(e) => handleRowEnter(e.currentTarget)}
           onClick={onClose}
         >
           <span>Source</span>
@@ -197,6 +252,9 @@ export function CardActionMenu({
             type="button"
             className="card-action-row"
             role="menuitem"
+            style={{ '--row-i': 4 } as React.CSSProperties}
+            onMouseEnter={(e) => handleRowEnter(e.currentTarget)}
+            onFocus={(e) => handleRowEnter(e.currentTarget)}
             onClick={() => {
               onClose();
               onRestore(asset);
@@ -209,6 +267,9 @@ export function CardActionMenu({
             type="button"
             className="card-action-row is-danger"
             role="menuitem"
+            style={{ '--row-i': 5 } as React.CSSProperties}
+            onMouseEnter={(e) => handleRowEnter(e.currentTarget, true)}
+            onFocus={(e) => handleRowEnter(e.currentTarget, true)}
             onClick={() => {
               onClose();
               onDeletePermanently(asset);
@@ -224,6 +285,9 @@ export function CardActionMenu({
             type="button"
             className="card-action-row"
             role="menuitem"
+            style={{ '--row-i': 4 } as React.CSSProperties}
+            onMouseEnter={(e) => handleRowEnter(e.currentTarget)}
+            onFocus={(e) => handleRowEnter(e.currentTarget)}
             onClick={() => {
               onClose();
               onMoveToTrash(asset);
@@ -236,6 +300,9 @@ export function CardActionMenu({
             type="button"
             className="card-action-row is-danger"
             role="menuitem"
+            style={{ '--row-i': 5 } as React.CSSProperties}
+            onMouseEnter={(e) => handleRowEnter(e.currentTarget, true)}
+            onFocus={(e) => handleRowEnter(e.currentTarget, true)}
             onClick={() => {
               onClose();
               onDeletePermanently(asset);
@@ -260,5 +327,5 @@ export function triggerAssetDownload(asset: Asset): void {
   a.rel = 'noreferrer';
   document.body.appendChild(a);
   a.click();
-  a.remove();
+  document.body.removeChild(a);
 }

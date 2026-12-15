@@ -10,16 +10,16 @@ import { ConfirmDialog, type ConfirmDialogProps } from './components/ConfirmDial
 import { CosmosChevron, CosmosHeart } from './components/CosmosHeart';
 import { FluidLightbox } from './components/FluidLightbox';
 import { InlineSearchBar } from './components/InlineSearchBar';
-import { VaultSheet } from './components/VaultSheet';
+import { ProfileMenu, type ThemeMode } from './components/ProfileMenu';
+import { VaultSheet, type WorkspaceProfile } from './components/VaultSheet';
 import { PhIcon } from './icons';
 import { prefersReducedMotion } from './physics';
-import { bestPaletteDistance, COLOR_MATCH_THRESHOLD, getTagPastelClass, QUICK_COLOR_SWATCHES } from './utils/color';
+import { bestPaletteDistance, COLOR_MATCH_THRESHOLD, getTagPastelClass } from './utils/color';
 import type { Asset, Collection, SyncInfo } from './types';
 
 const NAV_TOP = [
   { id: 'All Assets', icon: 'tray' },
   { id: 'Uncategorized', icon: 'folder-dashed' },
-  { id: 'All Tags', icon: 'tag' },
   { id: 'Trash', icon: 'trash' },
 ] as const;
 
@@ -129,14 +129,51 @@ export default function App() {
     lastSyncedLabel: '2s ago',
     totalAssets: 0,
   });
-  const [theme, setTheme] = useState<'dark' | 'light'>('dark');
+  const [profile, setProfile] = useState<WorkspaceProfile>(() => {
+    try {
+      const raw = localStorage.getItem('kestrel-workspace-profile');
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<WorkspaceProfile>;
+        return {
+          workspaceName:
+            typeof parsed.workspaceName === 'string' && parsed.workspaceName.trim()
+              ? parsed.workspaceName.trim()
+              : 'Kestrel Vault',
+          avatarDataUrl: typeof parsed.avatarDataUrl === 'string' ? parsed.avatarDataUrl : null,
+        };
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return { workspaceName: 'Kestrel Vault', avatarDataUrl: null };
+  });
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
+    try {
+      const saved = localStorage.getItem('kestrel-theme-mode');
+      if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'dark';
+  });
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
+    try {
+      const saved = localStorage.getItem('kestrel-theme-mode');
+      if (saved === 'light') return 'light';
+      if (saved === 'system') {
+        return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      }
+    } catch {
+      // ignore
+    }
+    return 'dark';
+  });
 
   const [activeFolder, setActiveFolder] = useState('All Assets');
   const [searchQuery, setSearchQuery] = useState('');
   const [activeTagFilter, setActiveTagFilter] = useState<string | null>(null);
   const [colorFilterHex, setColorFilterHex] = useState<string | null>(null);
-  const [colorPopoverOpen, setColorPopoverOpen] = useState(false);
-  const [zoomPopoverOpen, setZoomPopoverOpen] = useState(false);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
 
   const [selectedId, setSelectedId] = useState('ed_01');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -147,6 +184,7 @@ export default function App() {
   const [inspectorCollapsed, setInspectorCollapsed] = useState(true);
 
   const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [lightboxInfoOpen, setLightboxInfoOpen] = useState(false);
   const [lightboxSourceRect, setLightboxSourceRect] = useState<DOMRect | null>(null);
   const [recentViewedIds, setRecentViewedIds] = useState<string[]>(() => {
     try {
@@ -200,12 +238,13 @@ export default function App() {
   const windowRef = useRef<HTMLDivElement>(null);
   const sidebarTopRef = useRef<HTMLDivElement>(null);
   const sidebarFollowRef = useRef<HTMLDivElement>(null);
+  const sidebarHoverFollowRef = useRef<HTMLDivElement>(null);
+  const sidebarHoverVisibleRef = useRef(false);
+  const [sidebarScrollFade, setSidebarScrollFade] = useState({ top: false, bottom: false });
   const galleryScrollRef = useRef<HTMLDivElement>(null);
   const notesRef = useRef<HTMLTextAreaElement>(null);
-  const sliderTrackRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const anchorIdRef = useRef<string | null>(null);
-  const [sliding, setSliding] = useState(false);
 
   const inTauri = isTauriRuntime();
 
@@ -275,7 +314,22 @@ export default function App() {
         setAssets(st.assets);
         setCollections(st.collections);
         setSync(st.sync);
-        setTheme(st.theme === 'light' ? 'light' : 'dark');
+        const savedMode = (() => {
+          try {
+            return localStorage.getItem('kestrel-theme-mode');
+          } catch {
+            return null;
+          }
+        })();
+        if (savedMode === 'system') {
+          const sysDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true;
+          setThemeMode('system');
+          setTheme(sysDark ? 'dark' : 'light');
+        } else {
+          const resolved = st.theme === 'light' ? 'light' : 'dark';
+          setThemeMode(resolved);
+          setTheme(resolved);
+        }
         if (st.assets.length > 0) {
           const preferred = st.assets.find((a) => a.id === 'ed_01') || st.assets[0];
           setSelectedId(preferred.id);
@@ -291,25 +345,32 @@ export default function App() {
     document.body.setAttribute('data-theme', theme);
   }, [theme]);
 
-  // Dismiss popovers/context menus on outside click
   useEffect(() => {
-    if (!collectionMenu && !colorPopoverOpen && !zoomPopoverOpen && !addMenuOpen) return;
+    if (themeMode !== 'system' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const apply = (matches: boolean) => {
+      const next = matches ? 'dark' : 'light';
+      setTheme(next);
+      vaultApi.setTheme(next).catch(() => {});
+    };
+    apply(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => apply(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, [themeMode]);
+
+  // Dismiss sidebar collection context menu on outside click
+  useEffect(() => {
+    if (!collectionMenu) return;
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
-      if (collectionMenu && !target?.closest('.collection-context-menu')) {
+      if (!target?.closest('.collection-context-menu')) {
         setCollectionMenu(null);
-      }
-      if ((colorPopoverOpen || zoomPopoverOpen) && !target?.closest('.color-filter-anchor')) {
-        setColorPopoverOpen(false);
-        setZoomPopoverOpen(false);
-      }
-      if (addMenuOpen && !target?.closest('.add-menu-anchor')) {
-        setAddMenuOpen(false);
       }
     };
     window.addEventListener('mousedown', onPointerDown);
     return () => window.removeEventListener('mousedown', onPointerDown);
-  }, [collectionMenu, colorPopoverOpen, zoomPopoverOpen, addMenuOpen]);
+  }, [collectionMenu]);
 
   // Native macOS Drag-and-Drop import via Tauri v2 Webview events
   useEffect(() => {
@@ -495,6 +556,60 @@ export default function App() {
     };
   }, [updateSidebarFollow]);
 
+  const updateSidebarScrollFade = useCallback(() => {
+    const el = sidebarTopRef.current;
+    if (!el) return;
+    const top = el.scrollTop > 4;
+    const bottom = el.scrollTop + el.clientHeight < el.scrollHeight - 4;
+    setSidebarScrollFade((prev) => (prev.top === top && prev.bottom === bottom ? prev : { top, bottom }));
+  }, []);
+
+  useLayoutEffect(() => {
+    updateSidebarScrollFade();
+    const settle = window.setTimeout(updateSidebarScrollFade, 260);
+    return () => window.clearTimeout(settle);
+  }, [collections, expandedGroups, updateSidebarScrollFade]);
+
+  const hideSidebarHoverFollow = useCallback(() => {
+    const hover = sidebarHoverFollowRef.current;
+    sidebarHoverVisibleRef.current = false;
+    if (hover) {
+      hover.style.opacity = '0';
+      hover.classList.remove('is-ready');
+    }
+  }, []);
+
+  const handleSidebarHoverMove = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    const container = sidebarTopRef.current;
+    const hover = sidebarHoverFollowRef.current;
+    if (!container || !hover) return;
+    const row = (e.target as HTMLElement | null)?.closest<HTMLElement>('.nav-row');
+    if (!row || !container.contains(row) || row.classList.contains('is-active')) {
+      if (sidebarHoverVisibleRef.current) hideSidebarHoverFollow();
+      return;
+    }
+    let top = 0;
+    let left = 0;
+    let node: HTMLElement | null = row;
+    while (node && node !== container) {
+      top += node.offsetTop;
+      left += node.offsetLeft;
+      node = node.offsetParent as HTMLElement | null;
+    }
+    const wasVisible = sidebarHoverVisibleRef.current;
+    if (!wasVisible) hover.classList.remove('is-ready');
+    hover.style.width = `${row.offsetWidth}px`;
+    hover.style.height = `${row.offsetHeight}px`;
+    hover.style.transform = `translate3d(${left}px, ${top}px, 0)`;
+    hover.style.opacity = '1';
+    if (!wasVisible) {
+      sidebarHoverVisibleRef.current = true;
+      requestAnimationFrame(() => {
+        if (sidebarHoverVisibleRef.current) hover.classList.add('is-ready');
+      });
+    }
+  }, [hideSidebarHoverFollow]);
+
   // FLIP masonry reflow helper when changing column density
   const changeColumnsWithFlip = useCallback((nextCols: number) => {
     const clamped = Math.max(2, Math.min(5, nextCols));
@@ -544,13 +659,46 @@ export default function App() {
     }
   }, []);
 
-  const toggleTheme = useCallback(() => {
-    setTheme((prev) => {
-      const next = prev === 'dark' ? 'light' : 'dark';
-      vaultApi.setTheme(next).catch(() => {});
-      return next;
-    });
+  const handleUpdateProfile = useCallback(
+    (next: WorkspaceProfile, toastMessage?: string) => {
+      const normalized: WorkspaceProfile = {
+        workspaceName: next.workspaceName.trim() || 'Kestrel Vault',
+        avatarDataUrl: next.avatarDataUrl || null,
+      };
+      setProfile(normalized);
+      try {
+        localStorage.setItem('kestrel-workspace-profile', JSON.stringify(normalized));
+      } catch {
+        // ignore quota errors
+      }
+      if (toastMessage) {
+        showToast(toastMessage, 'check');
+      }
+    },
+    [showToast]
+  );
+
+  const handleSetThemeMode = useCallback((mode: ThemeMode) => {
+    setThemeMode(mode);
+    try {
+      localStorage.setItem('kestrel-theme-mode', mode);
+    } catch {
+      // ignore storage errors
+    }
+    const resolved: 'dark' | 'light' =
+      mode === 'system'
+        ? window.matchMedia?.('(prefers-color-scheme: dark)').matches
+          ? 'dark'
+          : 'light'
+        : mode;
+    setTheme(resolved);
+    vaultApi.setTheme(resolved).catch(() => {});
   }, []);
+
+  const toggleTheme = useCallback(() => {
+    const next: 'dark' | 'light' = theme === 'dark' ? 'light' : 'dark';
+    handleSetThemeMode(next);
+  }, [theme, handleSetThemeMode]);
 
   const handleDimensionsDetected = useCallback((assetId: string, w: number, h: number, durationSec?: number) => {
     if (w <= 0 || h <= 0) return;
@@ -818,6 +966,23 @@ export default function App() {
       showToast('Sync failed. Check vault folder permissions.', 'x', { isError: true });
     }
   }, [showToast]);
+
+  const handleChooseVaultFolder = useCallback(async () => {
+    try {
+      const st = await vaultApi.pickVaultFolder();
+      if (st) {
+        setAssets(st.assets);
+        setCollections(st.collections);
+        setSync(st.sync);
+        showToast('Switched Kestrel Vault folder', 'folder');
+        setVaultSheetOpen(false);
+      } else if (!inTauri) {
+        showToast('Folder picker runs in the macOS desktop app', 'folder');
+      }
+    } catch {
+      showToast('Could not open vault folder', 'x', { isError: true });
+    }
+  }, [inTauri, showToast]);
 
   const resolveCollectionGroup = useCallback(
     (folderName: string): string => {
@@ -1177,7 +1342,6 @@ export default function App() {
         else showToast('Color filter cleared', 'x');
         return next;
       });
-      setColorPopoverOpen(false);
     },
     [showToast]
   );
@@ -1448,8 +1612,8 @@ export default function App() {
         e.preventDefault();
         setLightboxOpen(false);
         setVaultSheetOpen(false);
-        setColorPopoverOpen(false);
-        setZoomPopoverOpen(false);
+        setProfileMenuOpen(false);
+        setAddMenuOpen(false);
         setCmdkOpen((o) => !o);
         return;
       }
@@ -1536,9 +1700,8 @@ export default function App() {
         if (lightboxOpen) return; // Handled by FluidLightbox for smooth coordinated exit
         if (collectionMenu) {
           setCollectionMenu(null);
-        } else if (colorPopoverOpen || zoomPopoverOpen || addMenuOpen) {
-          setColorPopoverOpen(false);
-          setZoomPopoverOpen(false);
+        } else if (profileMenuOpen || addMenuOpen) {
+          setProfileMenuOpen(false);
           setAddMenuOpen(false);
         } else if (selectedIds.length > 0) {
           e.preventDefault();
@@ -1594,8 +1757,7 @@ export default function App() {
     addMenuOpen,
     lightboxOpen,
     collectionMenu,
-    colorPopoverOpen,
-    zoomPopoverOpen,
+    profileMenuOpen,
     colorFilterHex,
     activeTagFilter,
     selectedIds,
@@ -1655,16 +1817,6 @@ export default function App() {
     },
     [assets]
   );
-
-  const sliderPct = ((columns - 2) / 3) * 100;
-  const updateSliderFromX = (clientX: number) => {
-    const el = sliderTrackRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const nextCols = Math.round(2 + ratio * 3);
-    if (nextCols !== columns) changeColumnsWithFlip(nextCols);
-  };
 
   const rootCollections = useMemo(
     () => collections.filter((c) => !c.parent).sort((a, b) => a.sortOrder - b.sortOrder),
@@ -1758,7 +1910,17 @@ export default function App() {
         {/* LEFT TRANSLUCENT SIDEBAR */}
         <aside className={`sidebar ${sidebarCollapsed ? 'is-collapsed' : ''}`} aria-label="Vault navigation" aria-hidden={sidebarCollapsed}>
           <div className="sidebar-inner">
-          <div className="sidebar-top" ref={sidebarTopRef} onScroll={() => updateSidebarFollow(false)}>
+          <div
+            className={`sidebar-top ${sidebarScrollFade.top ? 'has-top-fade' : ''} ${sidebarScrollFade.bottom ? 'has-bottom-fade' : ''}`}
+            ref={sidebarTopRef}
+            onScroll={() => {
+              updateSidebarFollow(false);
+              updateSidebarScrollFade();
+            }}
+            onMouseMove={handleSidebarHoverMove}
+            onMouseLeave={hideSidebarHoverFollow}
+          >
+            <div className="sidebar-hover-follow" ref={sidebarHoverFollowRef} aria-hidden="true" />
             <div className="sidebar-active-follow" ref={sidebarFollowRef} aria-hidden="true" />
 
             <div className="window-controls-row" data-tauri-drag-region>
@@ -1771,90 +1933,19 @@ export default function App() {
                   <span className="tl tl-green" />
                 </div>
               )}
-              <div className="sidebar-chrome-btns add-menu-anchor" style={{ position: 'relative' }}>
+              <div className="sidebar-chrome-btns">
                 <button
-                  className={`icon-btn-sm pressable ${addMenuOpen ? 'is-active' : ''}`}
-                  onClick={() => setAddMenuOpen((o) => !o)}
-                  title="Add Media (URL, Paste, or Files)"
-                  aria-label="Add media"
-                  aria-expanded={addMenuOpen}
-                >
-                  <PhIcon name="plus" size={14} />
-                </button>
-                <button
-                  className={`icon-btn-sm pressable ${!sidebarCollapsed ? 'is-active' : ''}`}
+                  className={`icon-btn-sm sidebar-toggle-btn pressable ${!sidebarCollapsed ? 'is-active' : ''}`}
                   onClick={() => setSidebarCollapsed((c) => !c)}
                   title="Toggle Sidebar (⌘\)"
                   aria-label="Toggle sidebar"
                 >
-                  <PhIcon name="sidebar-simple" size={14} />
+                  <PhIcon name="sidebar-simple" size={17} />
                 </button>
-
-                {addMenuOpen && (
-                  <div className="add-menu-popover" role="menu" aria-label="Add media options">
-                    <button
-                      type="button"
-                      className="add-menu-row"
-                      role="menuitem"
-                      onClick={() => {
-                        setAddMenuOpen(false);
-                        setAddUrlOpen(true);
-                      }}
-                    >
-                      <span className="add-menu-left">
-                        <PhIcon name="link-simple" size={13} />
-                        <span>Add from URL...</span>
-                      </span>
-                      <span className="kbd-hint">⇧⌘U</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="add-menu-row"
-                      role="menuitem"
-                      onClick={handlePasteFromClipboardButton}
-                    >
-                      <span className="add-menu-left">
-                        <PhIcon name="clipboard" size={13} />
-                        <span>Paste Clipboard</span>
-                      </span>
-                      <span className="kbd-hint">⌘V</span>
-                    </button>
-                    <div className="group-hairline" style={{ margin: '2px 0' }} />
-                    <button
-                      type="button"
-                      className="add-menu-row"
-                      role="menuitem"
-                      onClick={handleImportClick}
-                    >
-                      <span className="add-menu-left">
-                        <PhIcon name="folder" size={13} />
-                        <span>Import Files...</span>
-                      </span>
-                      <span className="kbd-hint">⌘O</span>
-                    </button>
-                  </div>
-                )}
               </div>
             </div>
 
-            <button
-              className="vault-switcher pressable"
-              onClick={() => setVaultSheetOpen(true)}
-              title="Configure Kestrel Vault & Google Drive Sync"
-              aria-label="Configure Kestrel Vault"
-            >
-              <span className="vault-id">
-                <span className="kestrel-mark" aria-hidden="true">
-                  <svg width="10" height="10" viewBox="0 0 12 12" fill="none">
-                    <path d="M1 11L6 1L11 11H8.25L6 6.37L3.75 11H1Z" fill="currentColor" />
-                  </svg>
-                </span>
-                <span className="vault-name">Kestrel Vault</span>
-              </span>
-              <PhIcon name="caret-up-down" size={12} />
-            </button>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
+            <div className="sidebar-sections-stack">
               <div className="nav-section">
                 {NAV_TOP.map((item) => {
                   const droppable = item.id === 'Trash' || item.id === 'Uncategorized';
@@ -1877,7 +1968,7 @@ export default function App() {
                         if (droppable) handleAssetDropOnTarget(e, item.id);
                       }}
                     >
-                      <PhIcon name={item.icon} size={15} />
+                      <PhIcon name={item.icon} size={18} />
                       <span className="nav-label">{item.id}</span>
                       <span className="nav-count">{folderCount(item.id)}</span>
                     </button>
@@ -1887,7 +1978,7 @@ export default function App() {
 
               <div className="nav-section">
                 <div className="nav-section-header">
-                  <span className="overline">Smart Views</span>
+                  <span className="sidebar-section-title">Smart views</span>
                 </div>
                 {SMART_VIEWS.map((item) => (
                   <button
@@ -1895,7 +1986,7 @@ export default function App() {
                     className={`nav-row pressable ${activeFolder === item.id ? 'is-active' : ''}`}
                     onClick={() => selectFolder(item.id)}
                   >
-                    <PhIcon name={item.icon} size={15} />
+                    <PhIcon name={item.icon} size={18} />
                     <span className="nav-label">{item.id}</span>
                     <span className="nav-count">{folderCount(item.id)}</span>
                   </button>
@@ -1903,11 +1994,10 @@ export default function App() {
               </div>
 
               <div className="nav-section">
-                <div className="nav-section-header">
-                  <span className="overline">Collections</span>
+                <div className="nav-section-header is-collections">
+                  <span className="sidebar-section-title">Collections</span>
                   <button
-                    className="icon-btn-sm pressable"
-                    style={{ width: 18, height: 18 }}
+                    className="icon-btn-sm collections-add-btn pressable"
                     onClick={() => {
                       setAddingSubParent(null);
                       setAddingRootCollection(true);
@@ -1915,7 +2005,7 @@ export default function App() {
                     title="New Collection"
                     aria-label="New Collection"
                   >
-                    <PhIcon name="plus" size={11} />
+                    <PhIcon name="plus" size={12} />
                   </button>
                 </div>
 
@@ -1963,10 +2053,10 @@ export default function App() {
                           <div className="nav-row-main">
                             {hasChildren && (
                               <span className={`tree-caret ${isOpen ? 'is-open' : ''}`} aria-hidden="true">
-                                <PhIcon name="caret-right-fill" size={8} />
+                                <PhIcon name="caret-right-fill" size={11} />
                               </span>
                             )}
-                            <PhIcon name={col.icon} size={14} />
+                            <PhIcon name={col.icon} size={17} />
                             <input
                               type="text"
                               className="nav-rename-input"
@@ -1999,11 +2089,11 @@ export default function App() {
                           >
                             {hasChildren && (
                               <span className={`tree-caret ${isOpen ? 'is-open' : ''}`} aria-hidden="true">
-                                <PhIcon name="caret-right-fill" size={8} />
+                                <PhIcon name="caret-right-fill" size={11} />
                               </span>
                             )}
-                            <PhIcon name={col.icon} size={14} />
-                            <span className="nav-label" style={hasChildren && isOpen ? { fontWeight: 500 } : undefined}>
+                            <PhIcon name={col.icon} size={17} />
+                            <span className="nav-label" style={hasChildren && isOpen ? { fontWeight: 600 } : undefined}>
                               {col.name}
                             </span>
                           </button>
@@ -2021,7 +2111,7 @@ export default function App() {
                           title={`Add sub-collection to ${col.name}`}
                           aria-label={`Add sub-collection to ${col.name}`}
                         >
-                          <PhIcon name="plus" size={11} />
+                          <PhIcon name="plus" size={12} />
                         </button>
                       </div>
 
@@ -2036,7 +2126,7 @@ export default function App() {
                                   if (isChildRenaming) {
                                     return (
                                       <div key={child.id} className="nav-row">
-                                        <PhIcon name={child.icon} size={14} />
+                                        <PhIcon name={child.icon} size={17} />
                                         <input
                                           type="text"
                                           className="nav-rename-input"
@@ -2090,7 +2180,7 @@ export default function App() {
                                       }}
                                       onDrop={(e) => handleAssetDropOnTarget(e, child.name)}
                                     >
-                                      <PhIcon name={child.icon} size={14} />
+                                      <PhIcon name={child.icon} size={17} />
                                       <span className="nav-label">{child.name}</span>
                                       <span className="nav-count">{folderCount(child.name)}</span>
                                     </button>
@@ -2162,10 +2252,10 @@ export default function App() {
               aria-label="Vault sync settings"
             >
               <span className="sync-left">
-                <PhIcon name="cloud-check" size={14} />
-                <span>{sync.isGoogleDrive ? 'Google Drive · Synced' : 'Vault · Synced'}</span>
+                <PhIcon name="cloud-check" size={16} />
+                <span>{sync.isGoogleDrive ? 'Google Drive' : profile.workspaceName}</span>
               </span>
-              <span className="sync-time">{sync.lastSyncedLabel}</span>
+              <span className="sync-time">Synced {sync.lastSyncedLabel.replace(/\s*ago$/i, '')}</span>
             </button>
           </div>
           </div>
@@ -2260,19 +2350,6 @@ export default function App() {
                 </button>
               )}
 
-              {activeTagFilter && (
-                <button
-                  className="active-filter-pill pressable"
-                  onClick={() => setActiveTagFilter(null)}
-                  title="Clear tag filter"
-                  aria-label={`Clear tag filter ${activeTagFilter}`}
-                >
-                  <PhIcon name="tag" size={10} />
-                  <span>#{activeTagFilter}</span>
-                  <PhIcon name="x" size={9} />
-                </button>
-              )}
-
               {activeFolder === 'Trash' && trashedTotal > 0 && (
                 <button
                   className="active-filter-pill is-danger pressable"
@@ -2294,8 +2371,7 @@ export default function App() {
               activeColorHex={colorFilterHex}
               onOpenChange={(nextOpen) => {
                 if (nextOpen) {
-                  setColorPopoverOpen(false);
-                  setZoomPopoverOpen(false);
+                  setProfileMenuOpen(false);
                   setAddMenuOpen(false);
                 }
                 setCmdkOpen(nextOpen);
@@ -2314,125 +2390,28 @@ export default function App() {
             />
 
             <div className="toolbar-right">
-              <div className="glass-capsule color-filter-anchor" style={{ position: 'relative' }}>
-                <button
-                  className={`capsule-btn pressable ${zoomPopoverOpen ? 'is-active' : ''}`}
-                  onClick={() => {
-                    setColorPopoverOpen(false);
-                    setZoomPopoverOpen((o) => !o);
-                  }}
-                  title="Grid Density (2 to 5 columns)"
-                  aria-label="Grid density"
-                  aria-expanded={zoomPopoverOpen}
-                >
-                  <PhIcon name="squares-four" size={15} />
-                </button>
-                <button
-                  className={`capsule-btn pressable ${colorFilterHex || colorPopoverOpen ? 'is-active' : ''}`}
-                  onClick={() => {
-                    setZoomPopoverOpen(false);
-                    setColorPopoverOpen((o) => !o);
-                  }}
-                  title="Filter by Color Similarity"
-                  aria-label="Filter by color"
-                  aria-expanded={colorPopoverOpen}
-                >
-                  {colorFilterHex ? (
-                    <span className="cmdk-color-dot" style={{ background: colorFilterHex, width: 13, height: 13 }} />
-                  ) : (
-                    <PhIcon name="swatches" size={15} />
-                  )}
-                </button>
-                <button
-                  className="capsule-btn pressable"
-                  onClick={toggleTheme}
-                  title={theme === 'dark' ? 'Switch to Light Mode (T)' : 'Switch to Dark Mode (T)'}
-                  aria-label="Toggle theme"
-                >
-                  <PhIcon name={theme === 'dark' ? 'sun' : 'moon'} size={15} />
-                </button>
-
-                {zoomPopoverOpen && (
-                  <div className="zoom-popover" role="dialog" aria-label="Grid density">
-                    <div className="zoom-popover-head">
-                      <span className="overline">Grid Density</span>
-                      <span className="zoom-popover-val">{columns} cols</span>
-                    </div>
-                    <div className="zoom-popover-row">
-                      <PhIcon name="squares-four" size={13} />
-                      <div
-                        ref={sliderTrackRef}
-                        className={`zoom-slider-track ${sliding ? 'is-dragging' : ''}`}
-                        role="slider"
-                        tabIndex={0}
-                        aria-label="Grid density"
-                        aria-valuemin={2}
-                        aria-valuemax={5}
-                        aria-valuenow={columns}
-                        aria-valuetext={`${columns} columns`}
-                        onKeyDown={(e) => {
-                          if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
-                            e.preventDefault();
-                            changeColumnsWithFlip(columns + 1);
-                          } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
-                            e.preventDefault();
-                            changeColumnsWithFlip(columns - 1);
-                          } else if (e.key === 'Home') {
-                            e.preventDefault();
-                            changeColumnsWithFlip(2);
-                          } else if (e.key === 'End') {
-                            e.preventDefault();
-                            changeColumnsWithFlip(5);
-                          }
-                        }}
-                        onPointerDown={(e) => {
-                          setSliding(true);
-                          e.currentTarget.setPointerCapture(e.pointerId);
-                          updateSliderFromX(e.clientX);
-                        }}
-                        onPointerMove={(e) => {
-                          if (sliding) updateSliderFromX(e.clientX);
-                        }}
-                        onPointerUp={() => setSliding(false)}
-                        onPointerCancel={() => setSliding(false)}
-                      >
-                        <div className="zoom-rail">
-                          <div className="zoom-fill" style={{ width: `${sliderPct}%` }} />
-                        </div>
-                        <div className="zoom-thumb" style={{ left: `${sliderPct}%` }} />
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {colorPopoverOpen && (
-                  <div className="color-popover" role="dialog" aria-label="Filter by color">
-                    <div className="color-popover-head">
-                      <span className="overline">Filter by Color</span>
-                      {colorFilterHex && (
-                        <button className="color-popover-clear" onClick={() => setColorFilterHex(null)}>
-                          Clear
-                        </button>
-                      )}
-                    </div>
-                    <div className="color-popover-grid">
-                      {QUICK_COLOR_SWATCHES.map((sw) => {
-                        const active = colorFilterHex?.toLowerCase() === sw.hex.toLowerCase();
-                        return (
-                          <button
-                            key={sw.hex}
-                            className={`color-popover-swatch pressable ${active ? 'is-active' : ''}`}
-                            style={{ background: sw.hex }}
-                            onClick={() => handleFilterByColor(sw.hex)}
-                            title={`${sw.label} (${sw.hex})`}
-                            aria-label={`Filter by ${sw.label}`}
-                          />
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-              </div>
+              <ProfileMenu
+                open={profileMenuOpen}
+                addMenuOpen={addMenuOpen}
+                sync={sync}
+                profile={profile}
+                totalAssets={folderCount('All Assets')}
+                themeMode={themeMode}
+                columns={columns}
+                colorFilterHex={colorFilterHex}
+                onOpenChange={setProfileMenuOpen}
+                onAddMenuOpenChange={setAddMenuOpen}
+                onSelectAllAssets={() => selectFolder('All Assets')}
+                onOpenVaultSettings={() => setVaultSheetOpen(true)}
+                onChooseFolder={handleChooseVaultFolder}
+                onOpenAddUrl={() => setAddUrlOpen(true)}
+                onPasteClipboard={handlePasteFromClipboardButton}
+                onImportFiles={handleImportClick}
+                onSetThemeMode={handleSetThemeMode}
+                onSetColumns={changeColumnsWithFlip}
+                onFilterColor={handleFilterByColor}
+                onSyncNow={handleSyncNow}
+              />
             </div>
           </header>
 
@@ -2445,31 +2424,6 @@ export default function App() {
               }
             }}
           >
-            {activeFolder === 'All Tags' && tagStats.length > 0 && (
-              <div className="tag-browser-bar" role="region" aria-label="Browse tags">
-                <button
-                  className={`tag-browser-pill pressable ${activeTagFilter === null ? 'is-active' : ''}`}
-                  onClick={() => setActiveTagFilter(null)}
-                >
-                  <span>All</span>
-                  <span className="tag-browser-count">{assets.filter((a) => !a.trashed).length}</span>
-                </button>
-                {tagStats.map(([tag, count]) => {
-                  const active = activeTagFilter?.toLowerCase() === tag.toLowerCase();
-                  return (
-                    <button
-                      key={tag}
-                      className={`tag-browser-pill pressable ${getTagPastelClass(tag)} ${active ? 'is-active' : ''}`}
-                      onClick={() => setActiveTagFilter(active ? null : tag)}
-                    >
-                      <span>#{tag}</span>
-                      <span className="tag-browser-count">{count}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
             {filteredAssets.length === 0 ? (
               <div style={{ height: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 10, color: 'var(--ink-muted)', paddingTop: 60 }}>
                 <PhIcon name={activeFolder === 'Trash' ? 'trash' : 'magnifying-glass'} size={24} />
@@ -2697,44 +2651,6 @@ export default function App() {
                 compact
               />
 
-              {batchAddingTag ? (
-                <input
-                  type="text"
-                  className="tag-inline-input"
-                  style={{ width: 92, height: 24 }}
-                  value={batchTagDraft}
-                  autoFocus
-                  placeholder="Add tag..."
-                  aria-label="Add tag to selected assets"
-                  onChange={(e) => setBatchTagDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      handleBatchAddTag(batchTagDraft);
-                      setBatchTagDraft('');
-                      setBatchAddingTag(false);
-                    } else if (e.key === 'Escape') {
-                      setBatchTagDraft('');
-                      setBatchAddingTag(false);
-                    }
-                  }}
-                  onBlur={() => {
-                    if (batchTagDraft.trim()) handleBatchAddTag(batchTagDraft);
-                    setBatchTagDraft('');
-                    setBatchAddingTag(false);
-                  }}
-                />
-              ) : (
-                <button
-                  className="bar-icon-btn pressable"
-                  onClick={() => setBatchAddingTag(true)}
-                  title="Tag selected assets"
-                  aria-label="Tag selected assets"
-                >
-                  <PhIcon name="tag" size={13} />
-                </button>
-              )}
-
               {selectedIds.length === 1 && selectedAsset && (
                 <>
                   <button
@@ -2888,64 +2804,6 @@ export default function App() {
                 </div>
 
                 <div className="inset-group">
-                  <span className="overline">Tags</span>
-                  <div className="tags-wrap">
-                    {selectedAsset.tags.map((tag) => (
-                      <span key={tag} className={`tag-chip ${getTagPastelClass(tag)}`}>
-                        <button
-                          className="tag-label-btn"
-                          onClick={() => handleFilterByTag(tag)}
-                          title={`Filter gallery by #${tag}`}
-                        >
-                          {tag}
-                        </button>
-                        <button
-                          className="tag-remove-btn"
-                          onClick={() => handleRemoveTag(selectedAsset.id, tag)}
-                          aria-label={`Remove tag ${tag}`}
-                        >
-                          <PhIcon name="x" size={9} />
-                        </button>
-                      </span>
-                    ))}
-                    {addingTag ? (
-                      <input
-                        type="text"
-                        className="tag-inline-input"
-                        value={tagDraft}
-                        autoFocus
-                        placeholder="New tag..."
-                        aria-label="New tag name"
-                        onChange={(e) => setTagDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ',') {
-                            e.preventDefault();
-                            handleAddTag(selectedAsset.id, tagDraft);
-                            setTagDraft('');
-                            setAddingTag(false);
-                          } else if (e.key === 'Escape') {
-                            setTagDraft('');
-                            setAddingTag(false);
-                          }
-                        }}
-                        onBlur={() => {
-                          if (tagDraft.trim()) handleAddTag(selectedAsset.id, tagDraft);
-                          setTagDraft('');
-                          setAddingTag(false);
-                        }}
-                      />
-                    ) : (
-                      <button
-                        className="tag-add-btn pressable"
-                        onClick={() => setAddingTag(true)}
-                        title="Add custom tag"
-                        aria-label="Add tag"
-                      >
-                        <PhIcon name="plus" size={11} />
-                      </button>
-                    )}
-                  </div>
-                  <div className="group-hairline" />
                   <div className="spec-row">
                     <span className="overline">Collection</span>
                     <CollectionPicker
@@ -3052,58 +2910,57 @@ export default function App() {
       </div>
 
       {/* CARD COLLECTION PICKER POPOVER (COSMOS-STYLE SAVE TO COLLECTION) */}
-      {cardColMenu && (
-        <CardCollectionMenu
-          menu={cardColMenu}
-          collections={collections}
-          assets={assets}
-          onSelectCollection={(asset, folder) => {
-            if (folder) setQuickSaveFolder(folder);
-            handleMoveAssets([asset.id], folder);
-          }}
-          onCreateCollectionAndAssign={async (asset, name) => {
-            try {
-              const existing = collections.find((c) => c.name.toLowerCase() === name.toLowerCase());
-              const targetName = existing ? existing.name : (await vaultApi.createCollection(name, null, 'folder')).name;
-              if (!existing) {
-                const created = { id: targetName, name: targetName, parent: null, icon: 'folder', sortOrder: collections.length + 1 };
-                setCollections((prev) => [...prev.filter((c) => c.id !== created.id), created]);
-              }
-              setQuickSaveFolder(targetName);
-              await handleMoveAssets([asset.id], targetName);
-            } catch {
-              showToast('Failed to create collection', 'x', { isError: true });
+      <CardCollectionMenu
+        menu={cardColMenu}
+        collections={collections}
+        assets={assets}
+        onSelectCollection={(asset, folder) => {
+          if (folder) setQuickSaveFolder(folder);
+          handleMoveAssets([asset.id], folder);
+        }}
+        onCreateCollectionAndAssign={async (asset, name) => {
+          try {
+            const existing = collections.find((c) => c.name.toLowerCase() === name.toLowerCase());
+            const targetName = existing ? existing.name : (await vaultApi.createCollection(name, null, 'folder')).name;
+            if (!existing) {
+              const created = { id: targetName, name: targetName, parent: null, icon: 'folder', sortOrder: collections.length + 1 };
+              setCollections((prev) => [...prev.filter((c) => c.id !== created.id), created]);
             }
-          }}
-          onClose={() => setCardColMenu(null)}
-        />
-      )}
+            setQuickSaveFolder(targetName);
+            await handleMoveAssets([asset.id], targetName);
+          } catch {
+            showToast('Failed to create collection', 'x', { isError: true });
+          }
+        }}
+        onClose={() => setCardColMenu(null)}
+      />
 
       {/* CARD THREE-DOTS ACTION POPOVER (COSMOS-STYLE) */}
-      {cardMenu && (
-        <CardActionMenu
-          menu={cardMenu}
-          onClose={() => setCardMenu(null)}
-          onCopyFile={handleCopyFile}
-          onDownload={(asset) => {
-            if (inTauri) {
-              handleRevealFinder(asset);
-            } else {
-              triggerAssetDownload(asset);
-              showToast(`Downloading ${asset.filename}`, 'download-simple');
-            }
-          }}
-          onInspect={(asset) => {
-            setSelectedId(asset.id);
-            if (asset.colors[0]) setActiveSwatchHex(asset.colors[0]);
+      <CardActionMenu
+        menu={cardMenu}
+        onClose={() => setCardMenu(null)}
+        onCopyFile={handleCopyFile}
+        onDownload={(asset) => {
+          if (inTauri) {
+            handleRevealFinder(asset);
+          } else {
+            triggerAssetDownload(asset);
+            showToast(`Downloading ${asset.filename}`, 'download-simple');
+          }
+        }}
+        onInspect={(asset) => {
+          setSelectedId(asset.id);
+          if (asset.colors[0]) setActiveSwatchHex(asset.colors[0]);
+          if (lightboxOpen) {
+            setLightboxInfoOpen(true);
+          } else {
             setInspectorCollapsed(false);
-          }}
-          onFindSimilarColor={handleFilterByColor}
-          onMoveToTrash={(asset) => handleTrashAssets([asset.id], true)}
-          onRestore={(asset) => handleTrashAssets([asset.id], false)}
-          onDeletePermanently={(asset) => requestDeletePermanently([asset.id])}
-        />
-      )}
+          }
+        }}
+        onMoveToTrash={(asset) => handleTrashAssets([asset.id], true)}
+        onRestore={(asset) => handleTrashAssets([asset.id], false)}
+        onDeletePermanently={(asset) => requestDeletePermanently([asset.id])}
+      />
 
       {/* SIDEBAR COLLECTION CONTEXT MENU */}
       {collectionMenu && (
@@ -3148,17 +3005,24 @@ export default function App() {
       {/* DESTRUCTIVE CONFIRMATION MODAL */}
       {confirmState && <ConfirmDialog {...confirmState} />}
 
-      {/* FLUID LIGHTBOX (BOARD 09) */}
+      {/* SAVEE & COSMOS FULL-BLEED LIGHTBOX (BOARDS 13 / 14 / 15) */}
       {lightboxOpen && selectedAsset && (
         <FluidLightbox
           asset={selectedAsset}
           assets={filteredAssets}
-          collections={collections}
+          allAssets={assets}
+          quickSaveFolder={quickSaveFolder}
           isGoogleDrive={sync.isGoogleDrive}
-          sourceRect={lightboxSourceRect}
+          infoOpen={lightboxInfoOpen}
+          isCollectionMenuOpen={cardColMenu?.asset.id === selectedAsset.id}
+          isActionMenuOpen={cardMenu?.asset.id === selectedAsset.id}
+          onInfoOpenChange={setLightboxInfoOpen}
           onClose={() => {
             setLightboxOpen(false);
+            setLightboxInfoOpen(false);
             setLightboxSourceRect(null);
+            setCardColMenu(null);
+            setCardMenu(null);
           }}
           onSelectAsset={(id) => {
             setSelectedId(id);
@@ -3174,22 +3038,55 @@ export default function App() {
               next ? 'heart-fill' : 'heart'
             );
           }}
-          onMoveFolder={(folder) => handleMoveAssets([selectedAsset.id], folder)}
+          onOpenCollectionMenu={(asset, rect, triggerEl) => {
+            setCardMenu(null);
+            if (cardColMenu?.asset.id === asset.id) {
+              setCardColMenu(null);
+            } else {
+              setCardColMenu({ asset, anchorRect: rect, triggerEl });
+            }
+          }}
+          onQuickSave={(asset, rect, triggerEl) => {
+            setCardMenu(null);
+            if (!asset.folder) {
+              const target = quickSaveFolder || collections[0]?.name || '';
+              if (target) handleMoveAssets([asset.id], target);
+            } else if (cardColMenu?.asset.id === asset.id) {
+              setCardColMenu(null);
+            } else {
+              setCardColMenu({ asset, anchorRect: rect, triggerEl });
+            }
+          }}
+          onOpenActionMenu={(asset, rect, triggerEl) => {
+            setCardColMenu(null);
+            if (cardMenu?.asset.id === asset.id) {
+              setCardMenu(null);
+            } else {
+              setCardMenu({ asset, anchorRect: rect, triggerEl });
+            }
+          }}
           onRestore={() => {
             handleTrashAssets([selectedAsset.id], false);
             setLightboxOpen(false);
             applyParentDepth(0);
           }}
           onDeletePermanently={() => requestDeletePermanently([selectedAsset.id])}
-          onAddTag={(t) => handleAddTag(selectedAsset.id, t)}
-          onRemoveTag={(t) => handleRemoveTag(selectedAsset.id, t)}
-          onFilterByTag={(tag) => {
-            setLightboxOpen(false);
-            handleFilterByTag(tag);
-          }}
           onCopyHex={handleCopyHex}
+          onCopyText={(text, label) => {
+            navigator.clipboard?.writeText(text).then(
+              () => showToast(`Copied ${label}`, 'copy'),
+              () => showToast(`Failed to copy ${label}`, 'x', { isError: true })
+            );
+          }}
           onCopyFile={handleCopyFile}
-          onOpenAsset={handleOpenAsset}
+          onDownload={(asset) => {
+            if (inTauri) {
+              handleRevealFinder(asset);
+            } else {
+              triggerAssetDownload(asset);
+              showToast(`Downloading ${asset.filename}`, 'download-simple');
+            }
+          }}
           onDimensionsDetected={handleDimensionsDetected}
           onParentDepth={applyParentDepth}
         />
@@ -3223,6 +3120,8 @@ export default function App() {
       {vaultSheetOpen && (
         <VaultSheet
           sync={sync}
+          profile={profile}
+          onUpdateProfile={handleUpdateProfile}
           onClose={() => setVaultSheetOpen(false)}
           onSyncNow={() => {
             handleSyncNow();
@@ -3245,22 +3144,7 @@ export default function App() {
               showToast('Could not switch to Google Drive folder', 'x', { isError: true });
             }
           }}
-          onChooseCustomFolder={async () => {
-            try {
-              const st = await vaultApi.pickVaultFolder();
-              if (st) {
-                setAssets(st.assets);
-                setCollections(st.collections);
-                setSync(st.sync);
-                showToast('Switched Kestrel Vault folder', 'folder');
-                setVaultSheetOpen(false);
-              } else if (!inTauri) {
-                showToast('Folder picker runs in the macOS desktop app', 'folder');
-              }
-            } catch {
-              showToast('Could not open vault folder', 'x', { isError: true });
-            }
-          }}
+          onChooseCustomFolder={handleChooseVaultFolder}
         />
       )}
 

@@ -42,7 +42,6 @@ export function InlineSearchBar({
   onClearRecentViewed,
   onCopyFile,
 }: InlineSearchBarProps) {
-  const [selectedTag, setSelectedTag] = useState<string | null>(null);
   const [highlightIdx, setHighlightIdx] = useState(0);
 
   const rootRef = useRef<HTMLDivElement>(null);
@@ -115,7 +114,6 @@ export function InlineSearchBar({
       requestAnimationFrame(() => inputRef.current?.focus());
     } else {
       inputRef.current?.blur();
-      setSelectedTag(null);
       setHighlightIdx(0);
     }
   }, [open]);
@@ -165,7 +163,6 @@ export function InlineSearchBar({
       );
     } else if (
       activeFolder !== 'All Assets' &&
-      activeFolder !== 'All Tags' &&
       activeFolder !== 'Trash' &&
       activeFolder !== 'Uncategorized'
     ) {
@@ -173,14 +170,6 @@ export function InlineSearchBar({
     }
     return list;
   }, [assets, activeFolder]);
-
-  const topTags = useMemo(() => {
-    const counts = new Map<string, number>();
-    scopedAssets.forEach((a) => {
-      a.tags.forEach((t) => counts.set(t, (counts.get(t) || 0) + 1));
-    });
-    return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  }, [scopedAssets]);
 
   const paletteColors = useMemo(() => {
     const picked: Array<{ hex: string; rgb: [number, number, number] }> = [];
@@ -219,26 +208,22 @@ export function InlineSearchBar({
 
   const matchingAssets = useMemo(() => {
     let list = scopedAssets;
-    if (selectedTag) {
-      const target = selectedTag.toLowerCase();
-      list = list.filter((a) => a.tags.some((t) => t.toLowerCase() === target));
-    }
     const q = query.trim().toLowerCase();
     if (q) {
       const tokens = q.split(/\s+/).filter(Boolean);
       list = list.filter((a) => {
-        const hay = `${a.title} ${a.filename} ${a.notes} ${a.tags.join(' ')} ${a.folder} ${a.tone} ${a.assetType} ${a.colors.join(' ')}`.toLowerCase();
+        const hay = `${a.title} ${a.filename} ${a.notes} ${a.folder} ${a.tone} ${a.assetType} ${a.colors.join(' ')}`.toLowerCase();
         return tokens.every((t) => hay.includes(t));
       });
     }
     return list;
-  }, [scopedAssets, selectedTag, query]);
+  }, [scopedAssets, query]);
 
   const suggestionCards = matchingAssets.slice(0, 12);
   const totalSelectable = suggestionCards.length;
   const safeHighlight = totalSelectable > 0 ? highlightIdx % totalSelectable : 0;
 
-  const hasFilter = Boolean(query.trim() || selectedTag);
+  const hasFilter = Boolean(query.trim());
 
   return (
     <div
@@ -265,7 +250,7 @@ export function InlineSearchBar({
           type="text"
           className="inline-search-input"
           value={query}
-          placeholder={open ? 'Search assets, tags, or colors' : 'Search assets'}
+          placeholder={open ? 'Search assets or colors' : 'Search assets'}
           aria-label="Search assets"
           aria-expanded={open}
           onFocus={() => {
@@ -288,11 +273,6 @@ export function InlineSearchBar({
                 onCopyFile(suggestionCards[safeHighlight]);
                 return;
               }
-            }
-            if (e.key === 'Backspace' && query === '' && selectedTag) {
-              e.preventDefault();
-              setSelectedTag(null);
-              return;
             }
             if (open && totalSelectable > 0) {
               if (e.key === 'ArrowRight' && e.currentTarget.selectionStart === query.length) {
@@ -325,7 +305,6 @@ export function InlineSearchBar({
             onClick={(e) => {
               e.stopPropagation();
               onQueryChange('');
-              setSelectedTag(null);
               if (open) inputRef.current?.focus();
             }}
             aria-label="Clear search"
@@ -345,33 +324,6 @@ export function InlineSearchBar({
         className={`inline-search-panel ${open ? 'is-open' : ''}`}
         aria-hidden={!open}
       >
-        {topTags.length > 0 && (
-          <div className="cmdk-section">
-            <span className="overline">Tags</span>
-            <div className="cmdk-pill-rail">
-              {topTags.map(([tag, count]) => {
-                const active = selectedTag?.toLowerCase() === tag.toLowerCase();
-                return (
-                  <button
-                    key={tag}
-                    type="button"
-                    tabIndex={open ? 0 : -1}
-                    className={`cmdk-tag-pill pressable ${active ? 'is-active' : ''}`}
-                    onClick={() => {
-                      setSelectedTag(active ? null : tag);
-                      setHighlightIdx(0);
-                      inputRef.current?.focus();
-                    }}
-                  >
-                    <span>{tag}</span>
-                    <span className="cmdk-tag-count">{count}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
         {paletteColors.length > 0 && (
           <div className="cmdk-section">
             <span className="overline">Colors</span>
@@ -439,56 +391,57 @@ export function InlineSearchBar({
           </div>
         )}
 
-        <div className="cmdk-section">
-          <span className="overline">{hasFilter ? 'Matches' : 'Suggestions'}</span>
-          {suggestionCards.length > 0 ? (
-            <div className={`cmdk-cards-rail ${suggestionCards.length > 4 ? 'has-fade' : ''}`}>
-              {suggestionCards.map((asset) => (
+        {hasFilter && (
+          <div className="cmdk-section">
+            <span className="overline">Matches</span>
+            {suggestionCards.length > 0 ? (
+              <div className={`cmdk-cards-rail ${suggestionCards.length > 4 ? 'has-fade' : ''}`}>
+                {suggestionCards.map((asset) => (
+                  <button
+                    key={asset.id}
+                    type="button"
+                    tabIndex={open ? 0 : -1}
+                    data-card-id={asset.id}
+                    className="cmdk-card"
+                    onClick={(e) => {
+                      const thumb = e.currentTarget.querySelector('.cmdk-card-thumb');
+                      onOpenChange(false);
+                      onLaunchAsset(asset.id, thumb ? thumb.getBoundingClientRect() : null);
+                    }}
+                  >
+                    <div className="cmdk-card-thumb">
+                      <AssetMedia
+                        src={resolveAssetSrc(asset)}
+                        poster={asset.posterUrl}
+                        alt={asset.title}
+                        filename={asset.filename}
+                        assetType={asset.assetType}
+                        mode="thumb"
+                      />
+                    </div>
+                    <span className="cmdk-card-title">{asset.title}</span>
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="cmdk-empty">
+                <span>No assets match &ldquo;{query}&rdquo;</span>
                 <button
-                  key={asset.id}
                   type="button"
                   tabIndex={open ? 0 : -1}
-                  data-card-id={asset.id}
-                  className="cmdk-card"
-                  onClick={(e) => {
-                    const thumb = e.currentTarget.querySelector('.cmdk-card-thumb');
-                    onOpenChange(false);
-                    onLaunchAsset(asset.id, thumb ? thumb.getBoundingClientRect() : null);
+                  className="cta-btn cta-secondary pressable"
+                  style={{ flex: 'none', height: 28, padding: '0 12px', fontSize: 11 }}
+                  onClick={() => {
+                    onQueryChange('');
+                    inputRef.current?.focus();
                   }}
                 >
-                  <div className="cmdk-card-thumb">
-                    <AssetMedia
-                      src={resolveAssetSrc(asset)}
-                      poster={asset.posterUrl}
-                      alt={asset.title}
-                      filename={asset.filename}
-                      assetType={asset.assetType}
-                      mode="thumb"
-                    />
-                  </div>
-                  <span className="cmdk-card-title">{asset.title}</span>
+                  Reset search
                 </button>
-              ))}
-            </div>
-          ) : (
-            <div className="cmdk-empty">
-              <span>No assets match {query ? `"${query}"` : `#${selectedTag}`}</span>
-              <button
-                type="button"
-                tabIndex={open ? 0 : -1}
-                className="cta-btn cta-secondary pressable"
-                style={{ flex: 'none', height: 28, padding: '0 12px', fontSize: 11 }}
-                onClick={() => {
-                  onQueryChange('');
-                  setSelectedTag(null);
-                  inputRef.current?.focus();
-                }}
-              >
-                Reset search
-              </button>
-            </div>
-          )}
-        </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

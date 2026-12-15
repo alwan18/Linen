@@ -14,6 +14,7 @@ import {
   Clock,
   CloudCheck,
   Command,
+  Contrast,
   Copy,
   Download,
   Ellipsis,
@@ -27,6 +28,7 @@ import {
   Heart,
   ImageOff,
   Inbox,
+  Info,
   LayoutGrid,
   Lightbulb,
   Link2,
@@ -35,6 +37,7 @@ import {
   Moon,
   Palette,
   PanelLeft,
+  PanelRightClose,
   Pencil,
   PenTool,
   Pin,
@@ -43,6 +46,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Settings,
   Shirt,
   SlidersHorizontal,
   Star,
@@ -60,6 +64,7 @@ import {
 const LUCIDE_MAP: Record<string, { icon: LucideIcon; filled?: boolean }> = {
   plus: { icon: Plus },
   'sidebar-simple': { icon: PanelLeft },
+  'panel-right-close': { icon: PanelRightClose },
   'caret-up-down': { icon: ChevronsUpDown },
   tray: { icon: Inbox },
   'folder-dashed': { icon: FolderOpen },
@@ -108,6 +113,7 @@ const LUCIDE_MAP: Record<string, { icon: LucideIcon; filled?: boolean }> = {
   'pencil-simple': { icon: Pencil },
   'arrow-counter-clockwise': { icon: RotateCcw },
   'image-broken': { icon: ImageOff },
+  info: { icon: Info },
   'dots-three': { icon: Ellipsis },
   swatches: { icon: SwatchBook },
   'link-simple': { icon: Link2 },
@@ -116,6 +122,8 @@ const LUCIDE_MAP: Record<string, { icon: LucideIcon; filled?: boolean }> = {
   'arrows-clockwise': { icon: RefreshCw },
   'download-simple': { icon: Download },
   'caret-down': { icon: ChevronDown },
+  settings: { icon: Settings },
+  'circle-half': { icon: Contrast },
 };
 
 export function PhIcon({

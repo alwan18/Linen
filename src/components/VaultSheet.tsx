@@ -1,77 +1,275 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { PhIcon } from '../icons';
 import { useModalFocusTrap } from '../utils/focusTrap';
 import type { SyncInfo } from '../types';
 
+export interface WorkspaceProfile {
+  workspaceName: string;
+  avatarDataUrl: string | null;
+}
+
 interface VaultSheetProps {
   sync: SyncInfo;
+  profile: WorkspaceProfile;
+  onUpdateProfile: (next: WorkspaceProfile, toastMessage?: string) => void;
   onClose: () => void;
   onSyncNow: () => void;
   onConnectDetectedDrive: (path: string) => void;
   onChooseCustomFolder: () => void;
 }
 
+function cropAvatarToDataUrl(file: File, size = 256): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read image'));
+    reader.onload = () => {
+      const src = typeof reader.result === 'string' ? reader.result : '';
+      if (!src) {
+        reject(new Error('Empty image data'));
+        return;
+      }
+      const img = new Image();
+      img.onerror = () => reject(new Error('Unsupported image format'));
+      img.onload = () => {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        const side = Math.min(w, h);
+        const sx = Math.floor((w - side) / 2);
+        const sy = Math.floor((h - side) / 2);
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(src);
+          return;
+        }
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+        resolve(canvas.toDataURL('image/webp', 0.9));
+      };
+      img.src = src;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 export function VaultSheet({
   sync,
+  profile,
+  onUpdateProfile,
   onClose,
   onSyncNow,
   onConnectDetectedDrive,
   onChooseCustomFolder,
 }: VaultSheetProps) {
   const sheetRef = useRef<HTMLDivElement>(null);
+  const avatarInputRef = useRef<HTMLInputElement>(null);
+  const [nameDraft, setNameDraft] = useState(profile.workspaceName);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   useModalFocusTrap(sheetRef, true);
 
+  useEffect(() => {
+    setNameDraft(profile.workspaceName);
+  }, [profile.workspaceName]);
+
+  const commitWorkspaceName = (notify = false) => {
+    const clean = nameDraft.trim() || 'Kestrel Vault';
+    setNameDraft(clean);
+    if (clean !== profile.workspaceName) {
+      onUpdateProfile(
+        { ...profile, workspaceName: clean },
+        notify ? `Workspace renamed to "${clean}"` : undefined
+      );
+    }
+  };
+
+  const handleAvatarFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setUploadError('Please choose an image file (PNG, JPG, WebP, or GIF).');
+      return;
+    }
+    setUploadError(null);
+    try {
+      const dataUrl = await cropAvatarToDataUrl(file, 256);
+      onUpdateProfile(
+        { workspaceName: nameDraft.trim() || profile.workspaceName || 'Kestrel Vault', avatarDataUrl: dataUrl },
+        'Profile image updated'
+      );
+    } catch {
+      setUploadError('Could not load that image. Try another file.');
+    }
+  };
+
+  const handleClose = () => {
+    commitWorkspaceName(false);
+    onClose();
+  };
+
   return (
-    <div className="cmdk-layer" role="dialog" aria-modal="true" aria-label="Kestrel Vault & Google Drive Sync">
-      <div className="cmdk-scrim" onClick={onClose} />
+    <div className="cmdk-layer" role="dialog" aria-modal="true" aria-label="Profile & Vault Settings">
+      <div className="cmdk-scrim" onClick={handleClose} />
       <div className="vault-sheet" ref={sheetRef} tabIndex={-1}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <span className="kestrel-mark" style={{ width: 26, height: 26 }}>
-              <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
-                <path d="M1 11L6 1L11 11H8.25L6 6.37L3.75 11H1Z" fill="currentColor" />
-              </svg>
+        <div className="sheet-header">
+          <div className="sheet-title-wrap">
+            <span className="profile-sheet-mark" aria-hidden="true">
+              {profile.avatarDataUrl ? (
+                <img src={profile.avatarDataUrl} alt="" className="profile-avatar-img" />
+              ) : (
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+                  <path d="M1 11L6 1L11 11H8.25L6 6.37L3.75 11H1Z" fill="currentColor" />
+                </svg>
+              )}
             </span>
             <div>
-              <div style={{ fontSize: 14, fontWeight: 600 }}>Kestrel Vault &amp; Google Drive</div>
-              <div style={{ fontSize: 11, color: 'var(--ink-muted)' }}>Local library with automatic folder sync</div>
+              <div className="sheet-title">{nameDraft.trim() || 'Kestrel Vault'}</div>
+              <div className="sheet-sub">Profile &amp; workspace settings</div>
             </div>
           </div>
-          <button className="cmdk-esc-btn pressable" onClick={onClose} aria-label="Close Vault Settings">Esc</button>
+          <button type="button" className="icon-btn-sm pressable" onClick={handleClose} aria-label="Close Settings">
+            <PhIcon name="x" size={14} />
+          </button>
         </div>
 
-        <div className="inset-group">
-          <div className="spec-row">
-            <span className="spec-key">Active Vault Path</span>
-            <span className="spec-val spec-val-strong">{sync.isGoogleDrive ? 'Google Drive' : 'Local Disk'}</span>
+        <div className="sheet-surface-card">
+          <div className="profile-editor-row">
+            <button
+              type="button"
+              className="profile-avatar-upload-btn"
+              onClick={() => avatarInputRef.current?.click()}
+              aria-label="Upload profile image"
+              title="Upload profile image"
+            >
+              {profile.avatarDataUrl ? (
+                <img src={profile.avatarDataUrl} alt={profile.workspaceName} className="profile-avatar-img" />
+              ) : (
+                <span className="profile-avatar-fallback" aria-hidden="true">
+                  <svg width="16" height="16" viewBox="0 0 12 12" fill="none">
+                    <path d="M1 11L6 1L11 11H8.25L6 6.37L3.75 11H1Z" fill="currentColor" />
+                  </svg>
+                </span>
+              )}
+              <span className="profile-avatar-overlay" aria-hidden="true">
+                <PhIcon name="camera" size={14} />
+              </span>
+            </button>
+
+            <div className="profile-editor-meta">
+              <div className="profile-editor-label">Profile photo</div>
+              <div className="profile-editor-actions">
+                <button
+                  type="button"
+                  className="profile-mini-btn"
+                  onClick={() => avatarInputRef.current?.click()}
+                >
+                  <PhIcon name="export" size={12} />
+                  <span>{profile.avatarDataUrl ? 'Change image' : 'Upload image'}</span>
+                </button>
+                {profile.avatarDataUrl && (
+                  <button
+                    type="button"
+                    className="profile-mini-btn is-subtle"
+                    onClick={() => {
+                      setUploadError(null);
+                      onUpdateProfile(
+                        { workspaceName: nameDraft.trim() || profile.workspaceName || 'Kestrel Vault', avatarDataUrl: null },
+                        'Profile image removed'
+                      );
+                    }}
+                  >
+                    Remove
+                  </button>
+                )}
+              </div>
+              {uploadError && <div className="profile-upload-error">{uploadError}</div>}
+            </div>
+
+            <input
+              ref={avatarInputRef}
+              type="file"
+              accept="image/*"
+              style={{ display: 'none' }}
+              onChange={handleAvatarFileChange}
+            />
           </div>
-          <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--ink-secondary)', wordBreak: 'break-all' }}>
-            {sync.vaultPath}
+
+          <div className="group-hairline" />
+
+          <div className="profile-name-field">
+            <label htmlFor="kestrel-workspace-name" className="spec-key">
+              Workspace name
+            </label>
+            <div className="profile-name-input-row">
+              <input
+                id="kestrel-workspace-name"
+                type="text"
+                className="profile-name-input"
+                value={nameDraft}
+                maxLength={48}
+                placeholder="Kestrel Vault"
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setNameDraft(val);
+                  const liveClean = val.trim();
+                  if (liveClean) {
+                    onUpdateProfile({ ...profile, workspaceName: liveClean });
+                  }
+                }}
+                onBlur={() => commitWorkspaceName(false)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commitWorkspaceName(true);
+                  }
+                }}
+              />
+              {nameDraft.trim() && nameDraft.trim() !== profile.workspaceName && (
+                <button
+                  type="button"
+                  className="profile-mini-btn"
+                  onClick={() => commitWorkspaceName(true)}
+                >
+                  Save
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="sheet-surface-card">
+          <div className="spec-row">
+            <span className="spec-key">Location</span>
+            <span className="spec-val spec-val-strong">{sync.vaultPath}</span>
           </div>
           <div className="group-hairline" />
           <div className="spec-row">
-            <span className="spec-key">Indexed Assets</span>
+            <span className="spec-key">Library</span>
             <span className="spec-val">{sync.totalAssets} items · Synced {sync.lastSyncedLabel}</span>
           </div>
         </div>
 
         {sync.detectedDrivePath && !sync.isGoogleDrive && (
           <button
+            type="button"
             className="cta-btn cta-primary pressable"
-            style={{ width: '100%', flex: 'none' }}
+            style={{ width: '100%', flex: 'none', height: 38, borderRadius: 14 }}
             onClick={() => onConnectDetectedDrive(sync.detectedDrivePath!)}
           >
             <PhIcon name="cloud-check" size={14} />
-            <span>Move Vault to Google Drive Desktop</span>
+            <span>Move to Google Drive</span>
           </button>
         )}
 
-        <div style={{ display: 'flex', gap: 8 }}>
-          <button className="cta-btn cta-secondary pressable" onClick={onChooseCustomFolder}>
+        <div className="sheet-actions">
+          <button type="button" className="cta-btn cta-secondary pressable" onClick={onChooseCustomFolder}>
             <PhIcon name="folder" size={13} />
             <span>Choose Folder…</span>
           </button>
-          <button className="cta-btn cta-primary pressable" onClick={onSyncNow}>
+          <button type="button" className="cta-btn cta-primary pressable" onClick={onSyncNow}>
             <PhIcon name="cloud-check" size={13} />
             <span>Sync Now</span>
           </button>
