@@ -17,7 +17,7 @@ function parseInputUrls(raw: string): string[] {
     .filter(Boolean)
     .map((token) => {
       if (/^https?:\/\//i.test(token)) return token;
-      if (/^[a-z0-9-]+(\.[a-z0-9-]+)+\/\S+/i.test(token)) return `https://${token}`;
+      if (/^[a-z0-9-]+(\.[a-z0-9-]+)+(\/\S*)?$/i.test(token)) return `https://${token}`;
       return '';
     })
     .filter(Boolean);
@@ -82,7 +82,7 @@ export function AddUrlModal({ defaultFolder, onCapture, onClose }: AddUrlModalPr
 
         <h2 className="capture-title">Import from URL</h2>
         <p className="capture-subtitle">
-          Paste a link from Pinterest, Savee, Designeer, or Recent.
+          Paste any website, image, or video link.
         </p>
 
         <form className="capture-pill-form" onSubmit={submit}>

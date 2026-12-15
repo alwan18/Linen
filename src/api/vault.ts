@@ -451,6 +451,7 @@ interface ResolvedUrlResponse {
   ext: string;
   width: number | null;
   height: number | null;
+  durationSec?: number | null;
 }
 
 function formatNowStamp(): string {
@@ -549,9 +550,19 @@ export const vaultApi = {
     if (isTauriRuntime()) {
       return invoke<VaultState>('get_vault_state');
     }
+    let savedIcons: Record<string, string> = {};
+    try {
+      const raw = localStorage.getItem('kestrel-collection-icons');
+      if (raw) savedIcons = JSON.parse(raw) as Record<string, string>;
+    } catch {
+      // ignore storage errors
+    }
     return {
       assets: FALLBACK_ASSETS.map((a) => ({ ...a, tags: [...a.tags], colors: [...a.colors] })),
-      collections: [...FALLBACK_COLLECTIONS],
+      collections: FALLBACK_COLLECTIONS.map((c) => ({
+        ...c,
+        icon: savedIcons[c.id] || savedIcons[c.name] || c.icon,
+      })),
       sync: {
         vaultPath: '~/Kestrel Vault',
         isGoogleDrive: false,
@@ -620,6 +631,13 @@ export const vaultApi = {
 
     const tags = [...extraTags];
 
+    const formattedDuration =
+      data.kind === 'video'
+        ? data.durationSec && Number.isFinite(data.durationSec) && data.durationSec > 0
+          ? `${Math.floor(Math.round(data.durationSec) / 60)}:${String(Math.round(data.durationSec) % 60).padStart(2, '0')}`
+          : 'VIDEO'
+        : null;
+
     const asset: Asset = {
       id: `web_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       title: data.title,
@@ -633,7 +651,7 @@ export const vaultApi = {
       size: data.kind === 'video' ? 'Stream' : 'Web',
       sizeBytes: 0,
       assetType: data.ext,
-      duration: data.kind === 'video' ? 'VIDEO' : null,
+      duration: formattedDuration,
       imported: formatNowStamp(),
       rating: 4,
       folder,
@@ -752,6 +770,21 @@ export const vaultApi = {
   async renameCollection(id: string, newName: string): Promise<Collection | null> {
     if (isTauriRuntime()) {
       return invoke<Collection>('rename_collection', { id, newName });
+    }
+    return null;
+  },
+
+  async updateCollectionIcon(id: string, icon: string): Promise<Collection | null> {
+    if (isTauriRuntime()) {
+      return invoke<Collection>('update_collection_icon', { id, icon });
+    }
+    try {
+      const raw = localStorage.getItem('kestrel-collection-icons');
+      const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+      map[id] = icon;
+      localStorage.setItem('kestrel-collection-icons', JSON.stringify(map));
+    } catch {
+      // ignore storage errors
     }
     return null;
   },

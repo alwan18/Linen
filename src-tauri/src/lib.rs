@@ -55,6 +55,7 @@ pub fn run() {
             commands::remove_tag,
             commands::create_collection,
             commands::rename_collection,
+            commands::update_collection_icon,
             commands::delete_collection,
             commands::reorder_collections,
             commands::delete_asset_permanently,

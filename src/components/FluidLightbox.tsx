@@ -219,98 +219,108 @@ export function FluidLightbox({
       <div className="lb-savee-shell" ref={sheetRef}>
         {/* MAIN FULL-BLEED STAGE COLUMN */}
         <div className="lb-savee-main">
-          {/* Minimal Savee + Cosmos Top Bar */}
-          <header className="lb-savee-topbar">
-            <div className="lb-savee-left">
-              <button
-                type="button"
-                className="lb-savee-circle pressable"
-                onClick={triggerClose}
-                title="Back to gallery (Esc)"
-                aria-label="Back to gallery"
-              >
-                <PhIcon name="caret-left" size={16} />
-              </button>
-            </div>
-
-            <div className="lb-savee-right">
-              <button
-                type="button"
-                className={`lb-savee-picker-pill ${isCollectionMenuOpen ? 'is-active' : ''}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onOpenCollectionMenu(
-                    asset,
-                    e.currentTarget.getBoundingClientRect(),
-                    e.currentTarget
-                  );
-                }}
-                aria-label={`Choose collection for ${asset.title}`}
-                aria-haspopup="dialog"
-                aria-expanded={isCollectionMenuOpen}
-              >
-                <span className="lb-savee-picker-label">{displayCollection}</span>
-                <CosmosChevron open={isCollectionMenuOpen} size={14} />
-              </button>
-
-              <button
-                type="button"
-                className={`lb-savee-save-pill pressable ${isSavedToTarget ? 'is-saved' : ''}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onQuickSave(asset, e.currentTarget.getBoundingClientRect(), e.currentTarget);
-                }}
-              >
-                {isSavedToTarget ? 'Saved' : 'Save'}
-              </button>
-
-              <button
-                type="button"
-                className={`lb-savee-circle ${asset.bookmarked ? 'is-bookmarked' : ''}`}
-                onClick={onToggleBookmark}
-                title={asset.bookmarked ? 'Remove Bookmark' : 'Bookmark'}
-                aria-label={asset.bookmarked ? 'Remove Bookmark' : 'Bookmark'}
-                aria-pressed={asset.bookmarked}
-              >
-                <CosmosHeart liked={asset.bookmarked} size={17} />
-              </button>
-
-              <button
-                type="button"
-                className={`lb-savee-circle ${isActionMenuOpen ? 'is-active' : ''}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onOpenActionMenu(
-                    asset,
-                    e.currentTarget.getBoundingClientRect(),
-                    e.currentTarget
-                  );
-                }}
-                title="More actions"
-                aria-label={`More actions for ${asset.title}`}
-                aria-haspopup="menu"
-                aria-expanded={isActionMenuOpen}
-              >
-                <PhIcon name="dots-three" size={17} />
-              </button>
-            </div>
-          </header>
-
-          {/* Scrollable Editorial Hero + Discovery Grid */}
+          {/* Scrollable Framed Stage Container + Discovery Grid (Board 20 / 21) */}
           <div className="lb-savee-scroll" ref={scrollRef}>
-            <div className="lb-savee-hero-stage" onClick={(e) => {
-              if (e.target === e.currentTarget) triggerClose();
-            }}>
-              <div className="lb-savee-hero-frame">
-                <AssetMedia
-                  src={src}
-                  poster={asset.posterUrl}
-                  alt={asset.title}
-                  filename={asset.filename}
-                  assetType={asset.assetType}
-                  mode="lightbox"
-                  onDimensionsDetected={(w, h, dur) => onDimensionsDetected?.(asset.id, w, h, dur)}
-                />
+            <div
+              className="lb-savee-stage-card"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) triggerClose();
+              }}
+            >
+              {/* Minimal Savee + Cosmos Top Bar inside Framed Stage */}
+              <header className="lb-savee-topbar">
+                <div className="lb-savee-left">
+                  <button
+                    type="button"
+                    className="lb-savee-circle pressable"
+                    onClick={triggerClose}
+                    title="Back to gallery (Esc)"
+                    aria-label="Back to gallery"
+                  >
+                    <PhIcon name="caret-left" size={16} />
+                  </button>
+                </div>
+
+                <div className="lb-savee-right">
+                  <button
+                    type="button"
+                    className={`lb-savee-picker-pill ${isCollectionMenuOpen ? 'is-active' : ''}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenCollectionMenu(
+                        asset,
+                        e.currentTarget.getBoundingClientRect(),
+                        e.currentTarget
+                      );
+                    }}
+                    aria-label={`Choose collection for ${asset.title}`}
+                    aria-haspopup="dialog"
+                    aria-expanded={isCollectionMenuOpen}
+                  >
+                    <span className="lb-savee-picker-label">{displayCollection}</span>
+                    <CosmosChevron open={isCollectionMenuOpen} size={14} />
+                  </button>
+
+                  <button
+                    type="button"
+                    className={`lb-savee-save-pill pressable ${isSavedToTarget ? 'is-saved' : ''}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onQuickSave(asset, e.currentTarget.getBoundingClientRect(), e.currentTarget);
+                    }}
+                  >
+                    {isSavedToTarget ? 'Saved' : 'Save'}
+                  </button>
+
+                  <button
+                    type="button"
+                    className={`lb-savee-circle ${asset.bookmarked ? 'is-bookmarked' : ''}`}
+                    onClick={onToggleBookmark}
+                    title={asset.bookmarked ? 'Remove Bookmark' : 'Bookmark'}
+                    aria-label={asset.bookmarked ? 'Remove Bookmark' : 'Bookmark'}
+                    aria-pressed={asset.bookmarked}
+                  >
+                    <CosmosHeart liked={asset.bookmarked} size={17} />
+                  </button>
+
+                  <button
+                    type="button"
+                    className={`lb-savee-circle ${isActionMenuOpen ? 'is-active' : ''}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenActionMenu(
+                        asset,
+                        e.currentTarget.getBoundingClientRect(),
+                        e.currentTarget
+                      );
+                    }}
+                    title="More actions"
+                    aria-label={`More actions for ${asset.title}`}
+                    aria-haspopup="menu"
+                    aria-expanded={isActionMenuOpen}
+                  >
+                    <PhIcon name="dots-three" size={17} />
+                  </button>
+                </div>
+              </header>
+
+              <div
+                className="lb-savee-hero-stage"
+                onClick={(e) => {
+                  if (e.target === e.currentTarget) triggerClose();
+                }}
+              >
+                <div className="lb-savee-hero-frame">
+                  <AssetMedia
+                    src={src}
+                    poster={asset.posterUrl}
+                    alt={asset.title}
+                    filename={asset.filename}
+                    assetType={asset.assetType}
+                    mode="lightbox"
+                    onDimensionsDetected={(w, h, dur) => onDimensionsDetected?.(asset.id, w, h, dur)}
+                  />
+                </div>
               </div>
             </div>
 

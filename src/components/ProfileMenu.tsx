@@ -5,6 +5,7 @@ import type { SyncInfo } from '../types';
 import type { WorkspaceProfile } from './VaultSheet';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
+type PopoverPhase = 'closed' | 'mounting' | 'open' | 'closing';
 
 const PROFILE_COLOR_SWATCHES = [
   { hex: '#0E0E10', label: 'Obsidian' },
@@ -51,10 +52,63 @@ interface FollowState {
   ready: boolean;
 }
 
+function useStageshowPopover(
+  open: boolean,
+  anchorElRef: React.RefObject<HTMLElement | null>,
+  onResetHover: () => void
+) {
+  const [phase, setPhase] = useState<PopoverPhase>(open ? 'open' : 'closed');
+  const [anchorRect, setAnchorRect] = useState<DOMRect | null>(null);
+  const phaseRef = useRef<PopoverPhase>(phase);
+  phaseRef.current = phase;
+
+  useLayoutEffect(() => {
+    let raf1 = 0;
+    let raf2 = 0;
+    let closeTimer = 0;
+
+    if (open) {
+      if (anchorElRef.current) {
+        setAnchorRect(anchorElRef.current.getBoundingClientRect());
+      }
+      onResetHover();
+
+      // If retargeting mid-close, glide smoothly back to open without remounting
+      if (phaseRef.current === 'closing' || phaseRef.current === 'open') {
+        setPhase('open');
+      } else {
+        setPhase('mounting');
+        raf1 = requestAnimationFrame(() => {
+          raf2 = requestAnimationFrame(() => {
+            setPhase('open');
+          });
+        });
+      }
+    } else if (phaseRef.current !== 'closed') {
+      setPhase('closing');
+      closeTimer = window.setTimeout(() => {
+        setPhase('closed');
+      }, 155);
+    }
+
+    return () => {
+      if (raf1) cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+      if (closeTimer) window.clearTimeout(closeTimer);
+    };
+  }, [open, anchorElRef, onResetHover]);
+
+  return {
+    phase,
+    mounted: phase !== 'closed',
+    anchorRect,
+    setAnchorRect,
+  };
+}
+
 export function ProfileMenu({
   open,
   addMenuOpen,
-  sync,
   profile,
   totalAssets,
   themeMode,
@@ -78,14 +132,6 @@ export function ProfileMenu({
   const menuRef = useRef<HTMLDivElement>(null);
   const addMenuRef = useRef<HTMLDivElement>(null);
 
-  const [anchorRect, setAnchorRect] = useState<DOMRect | null>(null);
-  const [mounted, setMounted] = useState(open);
-  const [isVisible, setIsVisible] = useState(false);
-
-  const [addAnchorRect, setAddAnchorRect] = useState<DOMRect | null>(null);
-  const [addMounted, setAddMounted] = useState(addMenuOpen);
-  const [addVisible, setAddVisible] = useState(false);
-
   const [follow, setFollow] = useState<FollowState>({
     y: 0,
     h: 40,
@@ -94,54 +140,38 @@ export function ProfileMenu({
   });
 
   const [addFollow, setAddFollow] = useState<FollowState>({
-    y: 4,
-    h: 38,
+    y: 5,
+    h: 40,
     visible: false,
     ready: false,
   });
 
-  // Retained-mount smooth enter/exit for Profile popover
-  useLayoutEffect(() => {
-    if (open) {
-      if (triggerRef.current) {
-        setAnchorRect(triggerRef.current.getBoundingClientRect());
-      }
-      setMounted(true);
-      setFollow((prev) => ({ ...prev, visible: false, ready: false }));
-      const raf = requestAnimationFrame(() => setIsVisible(true));
-      return () => cancelAnimationFrame(raf);
-    }
-    setIsVisible(false);
-    const timer = window.setTimeout(() => setMounted(false), 160);
-    return () => window.clearTimeout(timer);
-  }, [open]);
+  const resetProfileFollow = useMemo(
+    () => () => setFollow((prev) => ({ ...prev, visible: false, ready: false })),
+    []
+  );
+  const resetAddFollow = useMemo(
+    () => () => setAddFollow((prev) => ({ ...prev, visible: false, ready: false })),
+    []
+  );
 
-  // Retained-mount smooth enter/exit for Add popover
-  useLayoutEffect(() => {
-    if (addMenuOpen) {
-      if (addTriggerRef.current) {
-        setAddAnchorRect(addTriggerRef.current.getBoundingClientRect());
-      }
-      setAddMounted(true);
-      setAddFollow((prev) => ({ ...prev, visible: false, ready: false }));
-      const raf = requestAnimationFrame(() => setAddVisible(true));
-      return () => cancelAnimationFrame(raf);
-    }
-    setAddVisible(false);
-    const timer = window.setTimeout(() => setAddMounted(false), 160);
-    return () => window.clearTimeout(timer);
-  }, [addMenuOpen]);
+  const profilePop = useStageshowPopover(open, triggerRef, resetProfileFollow);
+  const addPop = useStageshowPopover(addMenuOpen, addTriggerRef, resetAddFollow);
 
-  // Keep popover anchored on resize
+  // Keep open popovers anchored cleanly on window resize
   useEffect(() => {
     if (!open && !addMenuOpen) return;
     const onResize = () => {
-      if (open && triggerRef.current) setAnchorRect(triggerRef.current.getBoundingClientRect());
-      if (addMenuOpen && addTriggerRef.current) setAddAnchorRect(addTriggerRef.current.getBoundingClientRect());
+      if (open && triggerRef.current) {
+        profilePop.setAnchorRect(triggerRef.current.getBoundingClientRect());
+      }
+      if (addMenuOpen && addTriggerRef.current) {
+        addPop.setAnchorRect(addTriggerRef.current.getBoundingClientRect());
+      }
     };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
-  }, [open, addMenuOpen]);
+  }, [open, addMenuOpen, profilePop, addPop]);
 
   // Outside click and Escape dismissal
   useEffect(() => {
@@ -186,26 +216,32 @@ export function ProfileMenu({
   }, [open, addMenuOpen, onOpenChange, onAddMenuOpenChange]);
 
   const profilePos = useMemo(() => {
-    if (!anchorRect) return null;
+    if (!profilePop.anchorRect) return null;
     const menuW = 286;
     const pad = 12;
-    const left = Math.max(pad, Math.min(anchorRect.right - menuW, window.innerWidth - menuW - pad));
+    const left = Math.max(
+      pad,
+      Math.min(profilePop.anchorRect.right - menuW, window.innerWidth - menuW - pad)
+    );
     return {
-      left,
-      top: anchorRect.bottom + 10,
+      left: Math.round(left),
+      top: Math.round(profilePop.anchorRect.bottom + 10),
     };
-  }, [anchorRect]);
+  }, [profilePop.anchorRect]);
 
   const addPos = useMemo(() => {
-    if (!addAnchorRect) return null;
+    if (!addPop.anchorRect) return null;
     const menuW = 232;
     const pad = 12;
-    const left = Math.max(pad, Math.min(addAnchorRect.right - menuW, window.innerWidth - menuW - pad));
+    const left = Math.max(
+      pad,
+      Math.min(addPop.anchorRect.right - menuW, window.innerWidth - menuW - pad)
+    );
     return {
-      left,
-      top: addAnchorRect.bottom + 10,
+      left: Math.round(left),
+      top: Math.round(addPop.anchorRect.bottom + 10),
     };
-  }, [addAnchorRect]);
+  }, [addPop.anchorRect]);
 
   const handleRowEnter = (
     el: HTMLElement,
@@ -226,6 +262,20 @@ export function ProfileMenu({
 
   const themeIndex = themeMode === 'light' ? 0 : themeMode === 'dark' ? 1 : 2;
   const gridIndex = columns <= 3 ? 0 : columns === 4 ? 1 : 2;
+
+  const profilePhaseClass =
+    profilePop.phase === 'open'
+      ? 'is-open'
+      : profilePop.phase === 'closing'
+        ? 'is-closing'
+        : 'is-mounting';
+
+  const addPhaseClass =
+    addPop.phase === 'open'
+      ? 'is-open'
+      : addPop.phase === 'closing'
+        ? 'is-closing'
+        : 'is-mounting';
 
   return (
     <div className="cosmos-toolbar-right">
@@ -286,17 +336,17 @@ export function ProfileMenu({
         </button>
       </div>
 
-      {addMounted &&
+      {addPop.mounted &&
         addPos &&
         createPortal(
           <div
             ref={addMenuRef}
-            className={`cosmos-add-popover ${addVisible ? 'is-open' : 'is-closing'}`}
+            className={`cosmos-add-popover ${addPhaseClass}`}
             role="menu"
             aria-label="Add media options"
-            aria-hidden={!addVisible}
+            aria-hidden={addPop.phase !== 'open'}
             style={{ left: addPos.left, top: addPos.top }}
-            onMouseLeave={() => setAddFollow((prev) => ({ ...prev, visible: false, ready: false }))}
+            onMouseLeave={resetAddFollow}
           >
             <div
               className={`profile-hover-follow ${addFollow.visible ? 'is-visible' : ''} ${addFollow.ready ? 'is-ready' : ''}`}
@@ -310,6 +360,7 @@ export function ProfileMenu({
               type="button"
               className="cosmos-profile-row"
               role="menuitem"
+              style={{ '--row-i': 0 } as React.CSSProperties}
               onMouseEnter={(e) => handleRowEnter(e.currentTarget, setAddFollow)}
               onFocus={(e) => handleRowEnter(e.currentTarget, setAddFollow)}
               onClick={() => {
@@ -327,6 +378,7 @@ export function ProfileMenu({
               type="button"
               className="cosmos-profile-row"
               role="menuitem"
+              style={{ '--row-i': 1 } as React.CSSProperties}
               onMouseEnter={(e) => handleRowEnter(e.currentTarget, setAddFollow)}
               onFocus={(e) => handleRowEnter(e.currentTarget, setAddFollow)}
               onClick={() => {
@@ -345,6 +397,7 @@ export function ProfileMenu({
               type="button"
               className="cosmos-profile-row"
               role="menuitem"
+              style={{ '--row-i': 2 } as React.CSSProperties}
               onMouseEnter={(e) => handleRowEnter(e.currentTarget, setAddFollow)}
               onFocus={(e) => handleRowEnter(e.currentTarget, setAddFollow)}
               onClick={() => {
@@ -362,21 +415,18 @@ export function ProfileMenu({
           document.body
         )}
 
-      {mounted &&
+      {profilePop.mounted &&
         profilePos &&
         createPortal(
           <div
             ref={menuRef}
-            className={`cosmos-profile-menu ${isVisible ? 'is-open' : 'is-closing'}`}
+            className={`cosmos-profile-menu ${profilePhaseClass}`}
             role="menu"
             aria-label="Kestrel Vault profile menu"
-            aria-hidden={!isVisible}
+            aria-hidden={profilePop.phase !== 'open'}
             style={{ left: profilePos.left, top: profilePos.top }}
           >
-            <div
-              className="cosmos-profile-list"
-              onMouseLeave={() => setFollow((prev) => ({ ...prev, visible: false, ready: false }))}
-            >
+            <div className="cosmos-profile-list" onMouseLeave={resetProfileFollow}>
               <div
                 className={`profile-hover-follow ${follow.visible ? 'is-visible' : ''} ${follow.ready ? 'is-ready' : ''}`}
                 aria-hidden="true"
@@ -390,6 +440,7 @@ export function ProfileMenu({
                 type="button"
                 className="cosmos-profile-row"
                 role="menuitem"
+                style={{ '--row-i': 0 } as React.CSSProperties}
                 onMouseEnter={(e) => handleRowEnter(e.currentTarget, setFollow)}
                 onFocus={(e) => handleRowEnter(e.currentTarget, setFollow)}
                 onClick={() => {
@@ -413,6 +464,7 @@ export function ProfileMenu({
                 type="button"
                 className="cosmos-profile-row"
                 role="menuitem"
+                style={{ '--row-i': 1 } as React.CSSProperties}
                 onMouseEnter={(e) => handleRowEnter(e.currentTarget, setFollow)}
                 onFocus={(e) => handleRowEnter(e.currentTarget, setFollow)}
                 onClick={() => {
@@ -431,6 +483,7 @@ export function ProfileMenu({
                 type="button"
                 className="cosmos-profile-row"
                 role="menuitem"
+                style={{ '--row-i': 2 } as React.CSSProperties}
                 onMouseEnter={(e) => handleRowEnter(e.currentTarget, setFollow)}
                 onFocus={(e) => handleRowEnter(e.currentTarget, setFollow)}
                 onClick={() => {
@@ -446,6 +499,7 @@ export function ProfileMenu({
                 type="button"
                 className="cosmos-profile-row"
                 role="menuitem"
+                style={{ '--row-i': 3 } as React.CSSProperties}
                 onMouseEnter={(e) => handleRowEnter(e.currentTarget, setFollow)}
                 onFocus={(e) => handleRowEnter(e.currentTarget, setFollow)}
                 onClick={() => {
@@ -461,6 +515,7 @@ export function ProfileMenu({
                 type="button"
                 className="cosmos-profile-row"
                 role="menuitem"
+                style={{ '--row-i': 4 } as React.CSSProperties}
                 onMouseEnter={(e) => handleRowEnter(e.currentTarget, setFollow)}
                 onFocus={(e) => handleRowEnter(e.currentTarget, setFollow)}
                 onClick={() => {

@@ -227,6 +227,17 @@ pub fn rename_collection(
 }
 
 #[tauri::command]
+pub fn update_collection_icon(
+    id: String,
+    icon: String,
+    state: State<'_, AppState>,
+) -> Result<Collection, String> {
+    let mut db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
+    db.update_collection_icon(&id, &icon)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn delete_collection(id: String, state: State<'_, AppState>) -> Result<(), String> {
     let mut db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
     db.delete_collection(&id).map_err(|e| e.to_string())

@@ -113,6 +113,505 @@ fn decode_html_entities(input: &str) -> String {
         .replace("&gt;", ">")
         .replace("&mdash;", "-")
         .replace("&ndash;", "-")
+        .replace("&#8212;", "-")
+        .replace("&#8211;", "-")
+}
+
+fn resolve_relative_url(candidate: &str, base_url: &str) -> Option<String> {
+    let trimmed = decode_html_entities(candidate.trim());
+    if trimmed.is_empty()
+        || trimmed.starts_with("data:")
+        || trimmed.starts_with("blob:")
+        || trimmed.starts_with("javascript:")
+        || trimmed.starts_with('#')
+    {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Some(trimmed);
+    }
+    let scheme = if base_url.starts_with("http://") {
+        "http"
+    } else {
+        "https"
+    };
+    if trimmed.starts_with("//") {
+        return Some(format!("{scheme}:{trimmed}"));
+    }
+    let after_scheme = base_url
+        .strip_prefix("https://")
+        .or_else(|| base_url.strip_prefix("http://"))?;
+    let host_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+    let origin = format!("{scheme}://{}", &after_scheme[..host_end]);
+    if trimmed.starts_with('/') {
+        return Some(format!("{origin}{trimmed}"));
+    }
+    let path_part = &after_scheme[host_end..];
+    let dir = match path_part.rsplit_once('/') {
+        Some((prefix, _)) if !prefix.is_empty() => format!("{prefix}/"),
+        _ => "/".to_string(),
+    };
+    Some(format!("{origin}{dir}{trimmed}"))
+}
+
+fn extract_html_title(html: &str) -> String {
+    let lower = html.to_lowercase();
+    let Some(start_tag) = lower.find("<title") else {
+        return String::new();
+    };
+    let Some(open_end_rel) = lower[start_tag..].find('>') else {
+        return String::new();
+    };
+    let content_start = start_tag + open_end_rel + 1;
+    let Some(close_rel) = lower[content_start..].find("</title>") else {
+        return String::new();
+    };
+    let raw = &html[content_start..content_start + close_rel];
+    decode_html_entities(raw)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn extract_link_href(html: &str, rel_needle: &str) -> Option<String> {
+    let lower = html.to_lowercase();
+    let mut search_from = 0;
+    while let Some(pos) = lower[search_from..].find("<link") {
+        let start = search_from + pos;
+        let end = match lower[start..].find('>') {
+            Some(rel) => start + rel + 1,
+            None => break,
+        };
+        search_from = end;
+        let tag = &html[start..end];
+        if let Some(rel) = extract_attr(tag, "rel") {
+            if rel.to_lowercase().split_whitespace().any(|tok| tok == rel_needle) {
+                if let Some(href) = extract_attr(tag, "href") {
+                    let decoded = decode_html_entities(href.trim());
+                    if !decoded.is_empty() {
+                        return Some(decoded);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_likely_embed_html_url(url: &str) -> bool {
+    let lower = url.to_lowercase();
+    let path_part = lower.split('?').next().unwrap_or(&lower);
+    lower.contains("youtube.com/embed")
+        || lower.contains("youtu.be/")
+        || lower.contains("player.vimeo.com/video")
+        || lower.contains("vimeo.com/moogaloop")
+        || lower.contains("dailymotion.com/embed")
+        || lower.contains("twitch.tv/")
+        || path_part.ends_with(".html")
+        || path_part.ends_with(".htm")
+        || path_part.ends_with(".php")
+        || path_part.ends_with(".swf")
+}
+
+fn is_likely_junk_image_url(url: &str) -> bool {
+    let lower = url.to_lowercase();
+    let path_part = lower.split('?').next().unwrap_or(&lower);
+    path_part.ends_with(".ico")
+        || lower.contains("favicon")
+        || lower.contains("apple-touch-icon")
+        || lower.contains("/sprite")
+        || lower.contains("1x1")
+        || lower.contains("spacer.")
+        || lower.contains("blank.gif")
+        || lower.contains("gravatar.com")
+        || lower.contains("/pixel.")
+        || lower.contains("doubleclick.net")
+        || lower.contains("analytics")
+        || lower.contains("details.so/og-inspo.png")
+}
+
+#[derive(Default)]
+struct JsonLdMedia {
+    video_url: Option<String>,
+    image_url: Option<String>,
+    poster_url: Option<String>,
+    title: Option<String>,
+    description: Option<String>,
+}
+
+fn pick_json_url(val: &serde_json::Value, base_url: &str) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        return resolve_relative_url(s, base_url);
+    }
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            if let Some(found) = pick_json_url(item, base_url) {
+                return Some(found);
+            }
+        }
+    } else if let Some(obj) = val.as_object() {
+        if let Some(u) = obj.get("contentUrl").and_then(|v| pick_json_url(v, base_url)) {
+            return Some(u);
+        }
+        if let Some(u) = obj.get("url").and_then(|v| pick_json_url(v, base_url)) {
+            return Some(u);
+        }
+    }
+    None
+}
+
+fn visit_json_ld(node: &serde_json::Value, base_url: &str, out: &mut JsonLdMedia) {
+    if let Some(arr) = node.as_array() {
+        for item in arr {
+            visit_json_ld(item, base_url, out);
+        }
+        return;
+    }
+    let Some(obj) = node.as_object() else {
+        return;
+    };
+    let mut types = Vec::new();
+    if let Some(t) = obj.get("@type") {
+        if let Some(s) = t.as_str() {
+            types.push(s.to_lowercase());
+        } else if let Some(arr) = t.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    types.push(s.to_lowercase());
+                }
+            }
+        }
+    }
+
+    if types.iter().any(|t| t == "videoobject") {
+        if out.video_url.is_none() {
+            if let Some(vid) = obj.get("contentUrl").and_then(|v| pick_json_url(v, base_url)) {
+                if !is_likely_embed_html_url(&vid) {
+                    out.video_url = Some(vid);
+                }
+            }
+        }
+        if out.poster_url.is_none() {
+            out.poster_url = obj
+                .get("thumbnailUrl")
+                .or_else(|| obj.get("image"))
+                .and_then(|v| pick_json_url(v, base_url));
+        }
+        if out.title.is_none() {
+            out.title = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| decode_html_entities(s.trim()))
+                .filter(|s| !s.is_empty());
+        }
+        if out.description.is_none() {
+            out.description = obj
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(|s| decode_html_entities(s.trim()))
+                .filter(|s| !s.is_empty());
+        }
+    } else if types.iter().any(|t| t == "imageobject") {
+        if out.image_url.is_none() {
+            if let Some(img) = obj
+                .get("contentUrl")
+                .or_else(|| obj.get("url"))
+                .and_then(|v| pick_json_url(v, base_url))
+            {
+                if !is_likely_junk_image_url(&img) {
+                    out.image_url = Some(img);
+                }
+            }
+        }
+        if out.title.is_none() {
+            out.title = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| decode_html_entities(s.trim()))
+                .filter(|s| !s.is_empty());
+        }
+    } else {
+        if let Some(v) = obj.get("video") {
+            visit_json_ld(v, base_url, out);
+        }
+        if out.image_url.is_none() {
+            if let Some(img) = obj.get("image").and_then(|v| pick_json_url(v, base_url)) {
+                if !is_likely_junk_image_url(&img) {
+                    out.image_url = Some(img);
+                }
+            }
+        }
+        if let Some(graph) = obj.get("@graph") {
+            visit_json_ld(graph, base_url, out);
+        }
+    }
+}
+
+fn extract_json_ld_media(html: &str, base_url: &str) -> JsonLdMedia {
+    let mut out = JsonLdMedia::default();
+    let lower = html.to_lowercase();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<script") {
+        let start = pos + rel;
+        let Some(open_end_rel) = lower[start..].find('>') else {
+            break;
+        };
+        let open_end = start + open_end_rel + 1;
+        let Some(close_rel) = lower[open_end..].find("</script>") else {
+            break;
+        };
+        let close_start = open_end + close_rel;
+        pos = close_start + 9;
+
+        let open_tag_lower = &lower[start..open_end];
+        if !open_tag_lower.contains("application/ld+json") {
+            continue;
+        }
+        let body = html[open_end..close_start].trim();
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) {
+            visit_json_ld(&parsed, base_url, &mut out);
+        }
+    }
+    out
+}
+
+fn extract_inline_video(html: &str, base_url: &str) -> Option<(String, Option<String>)> {
+    let lower = html.to_lowercase();
+    let mut best: Option<(String, Option<String>, i32)> = None;
+    let mut pos = 0;
+
+    while let Some(rel) = lower[pos..].find("<video") {
+        let start = pos + rel;
+        let Some(open_end_rel) = lower[start..].find('>') else {
+            break;
+        };
+        let open_end = start + open_end_rel + 1;
+        let close_start = lower[open_end..]
+            .find("</video>")
+            .map(|r| open_end + r)
+            .unwrap_or(open_end);
+        pos = close_start + 8.min(html.len().saturating_sub(close_start));
+
+        let open_tag = &html[start..open_end];
+        let open_lower = &lower[start..open_end];
+        let inner = &html[open_end..close_start];
+        let inner_lower = &lower[open_end..close_start];
+
+        let poster_url = extract_attr(open_tag, "poster").and_then(|p| resolve_relative_url(p, base_url));
+        let is_hero = open_lower.contains("data-inspo-hero-media")
+            || open_lower.contains("hero")
+            || open_lower.contains("detail");
+
+        if let Some(direct) = extract_attr(open_tag, "src")
+            .or_else(|| extract_attr(open_tag, "data-src"))
+            .and_then(|s| resolve_relative_url(s, base_url))
+        {
+            let lower_path = direct.to_lowercase();
+            let path_part = lower_path.split('?').next().unwrap_or(&lower_path);
+            if !is_likely_embed_html_url(&direct)
+                && (path_part.ends_with(".mp4")
+                    || path_part.ends_with(".webm")
+                    || path_part.ends_with(".mov")
+                    || path_part.ends_with(".m4v")
+                    || lower_path.contains("stream.mux.com/"))
+            {
+                let score = if is_hero { 100 } else { 60 };
+                if best.as_ref().map(|b| score > b.2).unwrap_or(true) {
+                    best = Some((direct, poster_url.clone(), score));
+                }
+            }
+        }
+
+        let mut s_pos = 0;
+        while let Some(s_rel) = inner_lower[s_pos..].find("<source") {
+            let s_start = s_pos + s_rel;
+            let Some(s_end_rel) = inner_lower[s_start..].find('>') else {
+                break;
+            };
+            let s_end = s_start + s_end_rel + 1;
+            s_pos = s_end;
+
+            let s_tag = &inner[s_start..s_end];
+            let Some(resolved) = extract_attr(s_tag, "src")
+                .or_else(|| extract_attr(s_tag, "data-src"))
+                .and_then(|s| resolve_relative_url(s, base_url))
+            else {
+                continue;
+            };
+            if is_likely_embed_html_url(&resolved) {
+                continue;
+            }
+            let s_type = extract_attr(s_tag, "type").unwrap_or("").to_lowercase();
+            let s_media = extract_attr(s_tag, "media").unwrap_or("").to_lowercase();
+            let lower_url = resolved.to_lowercase();
+            let path_part = lower_url.split('?').next().unwrap_or(&lower_url);
+            let is_hls = path_part.ends_with(".m3u8") || s_type.contains("mpegurl");
+            if is_hls && !lower_url.contains("stream.mux.com/") {
+                continue;
+            }
+            let is_video_src = path_part.ends_with(".mp4")
+                || path_part.ends_with(".webm")
+                || path_part.ends_with(".mov")
+                || path_part.ends_with(".m4v")
+                || s_type.starts_with("video/")
+                || lower_url.contains("stream.mux.com/");
+            if !is_video_src {
+                continue;
+            }
+            let mut score = if is_hero { 100 } else { 60 };
+            if path_part.ends_with(".mp4") || s_type.contains("mp4") {
+                score += 20;
+            }
+            if s_media.contains("max-width") || path_part.contains("/small-") || path_part.contains("/small_") {
+                score -= 25;
+            }
+            if path_part.contains("/big-") || path_part.contains("/big_") || path_part.contains("1080") {
+                score += 15;
+            }
+            if best.as_ref().map(|b| score > b.2).unwrap_or(true) {
+                best = Some((resolved, poster_url.clone(), score));
+            }
+        }
+    }
+
+    best.map(|(v, p, _)| (v, p))
+}
+
+fn pick_best_from_srcset(srcset: &str) -> Option<String> {
+    let mut best_url: Option<String> = None;
+    let mut best_score: i32 = -1;
+    for part in srcset.split(',') {
+        let mut tokens = part.split_whitespace();
+        let Some(url) = tokens.next() else {
+            continue;
+        };
+        let desc = tokens.next().unwrap_or("").to_lowercase();
+        let score = if let Some(w) = desc.strip_suffix('w') {
+            w.parse::<i32>().unwrap_or(1)
+        } else if let Some(x) = desc.strip_suffix('x') {
+            (x.parse::<f32>().unwrap_or(1.0) * 1000.0) as i32
+        } else {
+            1
+        };
+        if score >= best_score {
+            best_score = score;
+            best_url = Some(url.to_string());
+        }
+    }
+    best_url
+}
+
+fn extract_hero_image_fallback(html: &str, base_url: &str) -> Option<String> {
+    let lower = html.to_lowercase();
+    let mut best: Option<(String, i32)> = None;
+    let mut pos = 0;
+
+    while let Some(rel) = lower[pos..].find("<img") {
+        let start = pos + rel;
+        let Some(end_rel) = lower[start..].find('>') else {
+            break;
+        };
+        let end = start + end_rel + 1;
+        pos = end;
+
+        let tag = &html[start..end];
+        let tag_lower = &lower[start..end];
+        let srcset = extract_attr(tag, "srcset").or_else(|| extract_attr(tag, "data-srcset"));
+        let raw_opt = srcset
+            .and_then(pick_best_from_srcset)
+            .or_else(|| extract_attr(tag, "src").map(|s| s.to_string()))
+            .or_else(|| extract_attr(tag, "data-src").map(|s| s.to_string()))
+            .or_else(|| extract_attr(tag, "data-original").map(|s| s.to_string()));
+        let Some(resolved) = raw_opt.and_then(|r| resolve_relative_url(&r, base_url)) else {
+            continue;
+        };
+        if is_likely_junk_image_url(&resolved) {
+            continue;
+        }
+        let lower_url = resolved.to_lowercase();
+        let path_part = lower_url.split('?').next().unwrap_or(&lower_url);
+        if path_part.ends_with(".svg") {
+            continue;
+        }
+
+        let w = extract_attr(tag, "width")
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0);
+        let h = extract_attr(tag, "height")
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0);
+        if (w > 0 && w < 80) || (h > 0 && h < 80) {
+            continue;
+        }
+
+        let mut score = 20;
+        if tag_lower.contains("data-inspo-hero-media") || tag_lower.contains("fetchpriority=\"high\"") {
+            score += 80;
+        }
+        if tag_lower.contains("hero")
+            || tag_lower.contains("featured")
+            || tag_lower.contains("cover")
+            || tag_lower.contains("detail")
+        {
+            score += 25;
+        }
+        if w >= 400 || h >= 300 {
+            score += 30;
+        } else if w >= 200 || h >= 200 {
+            score += 15;
+        }
+        if path_part.ends_with(".jpg")
+            || path_part.ends_with(".jpeg")
+            || path_part.ends_with(".webp")
+            || path_part.ends_with(".png")
+            || path_part.ends_with(".avif")
+        {
+            score += 10;
+        }
+
+        if best.as_ref().map(|b| score > b.1).unwrap_or(true) {
+            best = Some((resolved, score));
+        }
+    }
+
+    best.map(|(u, _)| u)
+}
+
+fn extract_tag_matching(html: &str, tag_name: &str, required_attr_substring: &str) -> Option<String> {
+    let lower = html.to_lowercase();
+    let needle = format!("<{tag_name}");
+    let req = required_attr_substring.to_lowercase();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find(&needle) {
+        let start = pos + rel;
+        let Some(end_rel) = lower[start..].find('>') else {
+            break;
+        };
+        let end = start + end_rel + 1;
+        pos = end;
+        if lower[start..end].contains(&req) {
+            return Some(html[start..end].to_string());
+        }
+    }
+    None
+}
+
+fn normalize_mux_url(raw_url: &str) -> String {
+    let lower = raw_url.to_lowercase();
+    if let Some(after) = lower.strip_prefix("https://stream.mux.com/") {
+        if let Some(idx) = after.find(".m3u8") {
+            let playback_id = &raw_url["https://stream.mux.com/".len().."https://stream.mux.com/".len() + idx];
+            for quality in ["high.mp4", "medium.mp4", "low.mp4"] {
+                let candidate = format!("https://stream.mux.com/{playback_id}/{quality}");
+                if let Some((_, ct)) = curl_head_content_type(&candidate) {
+                    if ct.starts_with("video/") {
+                        return candidate;
+                    }
+                }
+            }
+        }
+    }
+    raw_url.to_string()
 }
 
 fn extract_meta(html: &str, key: &str) -> Option<String> {
@@ -186,7 +685,7 @@ fn extract_urls_containing(html: &str, must_contain: &str, exts: &[&str]) -> Vec
 
 fn infer_ext_from_url_or_ct(url: &str, content_type: &str) -> (String, bool) {
     let path = url.split('?').next().unwrap_or(url).to_lowercase();
-    if path.ends_with(".mp4") || content_type.contains("video/mp4") {
+    if path.ends_with(".mp4") || path.ends_with(".m4v") || content_type.contains("video/mp4") {
         return ("MP4".into(), true);
     }
     if path.ends_with(".webm") || content_type.contains("video/webm") {
@@ -201,6 +700,9 @@ fn infer_ext_from_url_or_ct(url: &str, content_type: &str) -> (String, bool) {
     if path.ends_with(".webp") || content_type.contains("image/webp") {
         return ("WEBP".into(), false);
     }
+    if path.ends_with(".avif") || content_type.contains("image/avif") {
+        return ("AVIF".into(), false);
+    }
     if path.ends_with(".gif") || content_type.contains("image/gif") {
         return ("GIF".into(), false);
     }
@@ -212,7 +714,14 @@ fn infer_ext_from_url_or_ct(url: &str, content_type: &str) -> (String, bool) {
 
 pub fn detect_source_site(url: &str) -> String {
     let lower = url.to_lowercase();
-    if lower.contains("designeer.xyz") {
+    if lower.contains("details.so")
+        || lower.contains("inspiration-library.b-cdn.net")
+        || lower.contains("inspo-sec-9072.b-cdn.net")
+    {
+        "Details.so".into()
+    } else if lower.contains("cosmos.so") || lower.contains("cosmos.co") || lower.contains("cdn.cosmos.so") {
+        "Cosmos".into()
+    } else if lower.contains("designeer.xyz") {
         "Designeer".into()
     } else if lower.contains("recent.design") {
         "Recent".into()
@@ -233,26 +742,333 @@ pub fn detect_source_site(url: &str) -> String {
 
 fn clean_title(raw: &str, fallback: &str) -> String {
     let trimmed = raw
+        .replace(" design inspiration | Details.so", "")
+        .replace(" | Details.so", "")
         .replace(" | Designeer", "")
         .replace(" — Recent", "")
         .replace(" - Recent", "")
         .replace(" | Savee", "")
         .replace(" - Savee", "")
         .replace(" | Pinterest", "")
-        .replace(" on Pinterest", "");
+        .replace(" on Pinterest", "")
+        .replace(" | Cosmos", "")
+        .replace(" / Cosmos", "")
+        .replace(" — ", " - ");
     let t = trimmed.trim();
-    if t.is_empty() {
+    if t.is_empty() || t.eq_ignore_ascii_case("Found on Cosmos") {
         fallback.to_string()
     } else {
         t.chars().take(90).collect()
     }
 }
 
+fn extract_cosmos_element_id(url: &str) -> Option<u64> {
+    let lower = url.to_lowercase();
+    if !lower.contains("cosmos.so") && !lower.contains("cosmos.co") {
+        return None;
+    }
+    if let Some(after_e) = lower.split("/e/").nth(1) {
+        let digits: String = after_e.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(id) = digits.parse::<u64>() {
+            return Some(id);
+        }
+    }
+    for key in ["elementid=", "element="] {
+        if let Some(after) = lower.split(key).nth(1) {
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(id) = digits.parse::<u64>() {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_cosmos_element(element_id: u64, canonical_url: &str) -> Option<ResolvedMedia> {
+    let body = serde_json::json!({
+        "query": "query($id: ElementId!) { elementView(elementId: $id) { element { __typename ... on ElementWithMediaTile { media { __typename url width height ... on Video { thumbnail { url } duration mux { mp4Url(quality: MEDIUM) } } ... on AnimatedImage { video { url } } } } } } }",
+        "variables": { "id": element_id }
+    })
+    .to_string();
+
+    let out = Command::new("/usr/bin/curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "10",
+            "-A",
+            USER_AGENT,
+            "-H",
+            "content-type: application/json",
+            "-H",
+            "origin: https://www.cosmos.so",
+            "-H",
+            "referer: https://www.cosmos.so/",
+            "--data",
+            &body,
+            "https://api.cosmos.so/graphql",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let media = json.pointer("/data/elementView/element/media")?;
+    let typename = media.get("__typename").and_then(|v| v.as_str()).unwrap_or("");
+
+    if typename == "Video" {
+        let video_url = media
+            .get("url")
+            .and_then(|v| v.as_str())
+            .or_else(|| media.pointer("/mux/mp4Url").and_then(|v| v.as_str()))?;
+        let poster_url = media
+            .pointer("/thumbnail/url")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let (ext, _) = infer_ext_from_url_or_ct(video_url, "video/mp4");
+        return Some(ResolvedMedia {
+            kind: "video".into(),
+            media_url: video_url.to_string(),
+            poster_url,
+            title: "Cosmos video".into(),
+            notes: String::new(),
+            source_url: canonical_url.to_string(),
+            source_site: "Cosmos".into(),
+            ext,
+        });
+    }
+
+    if typename == "AnimatedImage" {
+        if let Some(video_url) = media.pointer("/video/url").and_then(|v| v.as_str()) {
+            let poster_url = media.get("url").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let (ext, _) = infer_ext_from_url_or_ct(video_url, "video/mp4");
+            return Some(ResolvedMedia {
+                kind: "video".into(),
+                media_url: video_url.to_string(),
+                poster_url,
+                title: "Cosmos video".into(),
+                notes: String::new(),
+                source_url: canonical_url.to_string(),
+                source_site: "Cosmos".into(),
+                ext,
+            });
+        }
+    }
+
+    if let Some(url) = media.get("url").and_then(|v| v.as_str()) {
+        let (ext, is_vid) = infer_ext_from_url_or_ct(url, "image/jpeg");
+        return Some(ResolvedMedia {
+            kind: if is_vid { "video".into() } else { "image".into() },
+            media_url: url.to_string(),
+            poster_url: None,
+            title: if is_vid { "Cosmos video".into() } else { "Cosmos visual".into() },
+            notes: String::new(),
+            source_url: canonical_url.to_string(),
+            source_site: "Cosmos".into(),
+            ext,
+        });
+    }
+
+    None
+}
+
+#[derive(Default)]
+struct PinterestExtracted {
+    mp4_url: Option<String>,
+    hls_url: Option<String>,
+    poster_url: Option<String>,
+    image_url: Option<String>,
+    title: Option<String>,
+    description: Option<String>,
+}
+
+fn collect_pinterest_video_list(
+    video_list: &serde_json::Value,
+    best_mp4: &mut Option<(String, Option<String>, i64)>,
+    best_hls: &mut Option<(String, Option<String>, i64)>,
+) {
+    let Some(map) = video_list.as_object() else {
+        return;
+    };
+    for (key, entry) in map {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let Some(raw_url) = obj.get("url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !raw_url.starts_with("http://") && !raw_url.starts_with("https://") {
+            continue;
+        }
+        let lower = raw_url.to_lowercase();
+        let path_part = lower.split('?').next().unwrap_or(&lower);
+        let w = obj.get("width").and_then(|v| v.as_i64()).unwrap_or(0);
+        let h = obj.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
+        let thumb = obj
+            .get("thumbnail")
+            .and_then(|v| v.as_str())
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            .map(|s| s.to_string());
+        let mut score = if w > 0 && h > 0 { (w * h).min(4_000_000) / 1000 } else { 100 };
+        let key_upper = key.to_uppercase();
+        if key_upper.contains("720P")
+            || key_upper.contains("1080P")
+            || key_upper.contains("V_EXP7")
+            || path_part.contains("720p")
+            || path_part.contains("1080p")
+        {
+            score += 5000;
+        }
+        if path_part.ends_with(".mp4") || path_part.ends_with(".webm") || path_part.ends_with(".mov") {
+            if best_mp4.as_ref().map(|b| score > b.2).unwrap_or(true) {
+                *best_mp4 = Some((raw_url.to_string(), thumb, score));
+            }
+        } else if path_part.ends_with(".m3u8") {
+            if best_hls.as_ref().map(|b| score > b.2).unwrap_or(true) {
+                *best_hls = Some((raw_url.to_string(), thumb, score));
+            }
+        }
+    }
+}
+
+fn extract_pinterest_pin_id(url: &str) -> Option<String> {
+    let after_pin = url.split("/pin/").nth(1)?;
+    let segment = after_pin.split(['?', '#', '/']).next()?;
+    let tail = segment.rsplit("--").next().unwrap_or(segment);
+    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() >= 6 {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
+fn extract_pinterest_pws_data(html: &str, pin_id: Option<&str>) -> PinterestExtracted {
+    let mut out = PinterestExtracted::default();
+    let mut best_mp4: Option<(String, Option<String>, i64)> = None;
+    let mut best_hls: Option<(String, Option<String>, i64)> = None;
+
+    let lower = html.to_lowercase();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<script") {
+        let start = pos + rel;
+        let Some(open_end_rel) = lower[start..].find('>') else {
+            break;
+        };
+        let open_end = start + open_end_rel + 1;
+        let Some(close_rel) = lower[open_end..].find("</script>") else {
+            break;
+        };
+        let close_start = open_end + close_rel;
+        pos = close_start + 9;
+
+        let open_tag = &lower[start..open_end];
+        if !open_tag.contains("__pws_initial_props__") && !open_tag.contains("__pws_data__") {
+            continue;
+        }
+        let body = html[open_end..close_start].trim();
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) else {
+            continue;
+        };
+        let pins = parsed
+            .pointer("/initialReduxState/pins")
+            .or_else(|| parsed.pointer("/props/initialReduxState/pins"))
+            .and_then(|v| v.as_object());
+        let Some(pins_map) = pins else {
+            continue;
+        };
+        let pin_obj = pin_id
+            .and_then(|id| pins_map.get(id))
+            .or_else(|| pins_map.values().next());
+        let Some(pin) = pin_obj else {
+            continue;
+        };
+
+        if out.title.is_none() {
+            out.title = ["title", "grid_title", "seo_title"]
+                .iter()
+                .find_map(|k| pin.get(*k).and_then(|v| v.as_str()))
+                .map(|s| decode_html_entities(s.trim()))
+                .filter(|s| !s.is_empty());
+        }
+        if out.description.is_none() {
+            out.description = ["description", "grid_description", "seo_description"]
+                .iter()
+                .find_map(|k| pin.get(*k).and_then(|v| v.as_str()))
+                .map(|s| decode_html_entities(s.trim()))
+                .filter(|s| !s.is_empty());
+        }
+        if out.image_url.is_none() {
+            out.image_url = ["/images/orig/url", "/images/736x/url", "/images/564x/url"]
+                .iter()
+                .find_map(|ptr| pin.pointer(ptr).and_then(|v| v.as_str()))
+                .map(|s| s.to_string());
+        }
+        if let Some(vlist) = pin.pointer("/videos/video_list") {
+            collect_pinterest_video_list(vlist, &mut best_mp4, &mut best_hls);
+        }
+        if let Some(pages) = pin.pointer("/story_pin_data/pages").and_then(|v| v.as_array()) {
+            for page in pages {
+                if let Some(blocks) = page.get("blocks").and_then(|v| v.as_array()) {
+                    for block in blocks {
+                        if let Some(vlist) = block.pointer("/video/video_list") {
+                            collect_pinterest_video_list(vlist, &mut best_mp4, &mut best_hls);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(slots) = pin.pointer("/carousel_data/carousel_slots").and_then(|v| v.as_array()) {
+            for slot in slots {
+                if let Some(vlist) = slot.pointer("/videos/video_list") {
+                    collect_pinterest_video_list(vlist, &mut best_mp4, &mut best_hls);
+                }
+            }
+        }
+    }
+
+    if let Some((u, thumb, _)) = best_mp4 {
+        out.mp4_url = Some(u);
+        if thumb.is_some() {
+            out.poster_url = thumb;
+        }
+    }
+    if let Some((u, thumb, _)) = best_hls {
+        out.hls_url = Some(u);
+        if out.poster_url.is_none() && thumb.is_some() {
+            out.poster_url = thumb;
+        }
+    }
+    out
+}
+
 pub fn resolve_media_url(raw_url: &str) -> Result<ResolvedMedia, String> {
-    let trimmed = raw_url.trim();
+    let mut trimmed = raw_url.trim().to_string();
     if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
         return Err("URL must start with http:// or https://".into());
     }
+
+    // Normalize cosmos.co typo -> www.cosmos.so
+    if trimmed.contains("://cosmos.co/") || trimmed.contains("://www.cosmos.co/") {
+        trimmed = trimmed
+            .replace("://www.cosmos.co/", "://www.cosmos.so/")
+            .replace("://cosmos.co/", "://www.cosmos.so/");
+    }
+
+    // Normalize Mux HLS (.m3u8) links to direct MP4
+    trimmed = normalize_mux_url(&trimmed);
+
+    // 0. Cosmos element URL via GraphQL API (resolves Video + AnimatedImage MP4s cleanly)
+    if let Some(cosmos_id) = extract_cosmos_element_id(&trimmed) {
+        let canonical = format!("https://www.cosmos.so/e/{cosmos_id}");
+        if let Some(resolved) = resolve_cosmos_element(cosmos_id, &canonical) {
+            return Ok(resolved);
+        }
+    }
+
+    let trimmed = trimmed.as_str();
 
     // 1. Check if direct image/video file via HEAD
     if let Some((final_url, ct)) = curl_head_content_type(trimmed) {
@@ -290,16 +1106,94 @@ pub fn resolve_media_url(raw_url: &str) -> Result<ResolvedMedia, String> {
 
     let og_title = extract_meta(&html, "og:title")
         .or_else(|| extract_meta(&html, "twitter:title"))
-        .unwrap_or_default();
+        .unwrap_or_else(|| extract_html_title(&html));
     let og_desc = extract_meta(&html, "og:description")
         .or_else(|| extract_meta(&html, "twitter:description"))
+        .or_else(|| extract_meta(&html, "description"))
         .unwrap_or_default();
-    let og_image = extract_meta(&html, "og:image")
-        .or_else(|| extract_meta(&html, "twitter:image"));
+    let og_image = extract_meta(&html, "og:image:secure_url")
+        .or_else(|| extract_meta(&html, "og:image:url"))
+        .or_else(|| extract_meta(&html, "og:image"))
+        .or_else(|| extract_meta(&html, "twitter:image"))
+        .or_else(|| extract_meta(&html, "twitter:image:src"))
+        .or_else(|| extract_link_href(&html, "image_src"))
+        .and_then(|raw| resolve_relative_url(&raw, &final_url));
     let og_video = extract_meta(&html, "og:video:secure_url")
         .or_else(|| extract_meta(&html, "og:video:url"))
         .or_else(|| extract_meta(&html, "og:video"))
-        .or_else(|| extract_meta(&html, "twitter:player:stream"));
+        .or_else(|| extract_meta(&html, "twitter:player:stream"))
+        .and_then(|raw| resolve_relative_url(&raw, &final_url));
+
+    // Platform 0: Details.so (details.so/inspo/<slug>)
+    if lower_url.contains("details.so") {
+        let json_ld = extract_json_ld_media(&html, &final_url);
+        let hero_poster = extract_tag_matching(&html, "img", "data-inspo-video-poster")
+            .and_then(|tag| extract_attr(&tag, "src").map(|s| s.to_string()))
+            .and_then(|src| resolve_relative_url(&src, &final_url))
+            .or_else(|| json_ld.poster_url.clone())
+            .or_else(|| og_image.clone().filter(|u| !is_likely_junk_image_url(u)));
+
+        let details_video = json_ld.video_url.clone().or_else(|| {
+            if html.to_lowercase().contains("data-inspo-hero-media") {
+                extract_inline_video(&html, &final_url).map(|(v, _)| v)
+            } else {
+                None
+            }
+        });
+        if let Some(video_url) = details_video {
+            let resolved_vid = normalize_mux_url(&video_url);
+            let (ext, _) = infer_ext_from_url_or_ct(&resolved_vid, "video/mp4");
+            let title_src = if !og_title.is_empty() {
+                og_title.as_str()
+            } else {
+                json_ld.title.as_deref().unwrap_or("")
+            };
+            let desc_src = if !og_desc.is_empty() {
+                og_desc
+            } else {
+                json_ld.description.unwrap_or_default()
+            };
+            return Ok(ResolvedMedia {
+                kind: "video".into(),
+                media_url: resolved_vid,
+                poster_url: hero_poster,
+                title: clean_title(title_src, "Details.so motion"),
+                notes: desc_src,
+                source_url: final_url,
+                source_site: "Details.so".into(),
+                ext,
+            });
+        }
+
+        if let Some(hero_img_tag) = extract_tag_matching(&html, "img", "data-inspo-hero-media") {
+            if let Some(img_url) = extract_attr(&hero_img_tag, "src")
+                .and_then(|s| resolve_relative_url(s, &final_url))
+                .filter(|u| !is_likely_junk_image_url(u))
+            {
+                let (ext, _) = infer_ext_from_url_or_ct(&img_url, "image/jpeg");
+                let title_src = if !og_title.is_empty() {
+                    og_title.as_str()
+                } else {
+                    json_ld.title.as_deref().unwrap_or("")
+                };
+                let desc_src = if !og_desc.is_empty() {
+                    og_desc
+                } else {
+                    json_ld.description.unwrap_or_default()
+                };
+                return Ok(ResolvedMedia {
+                    kind: "image".into(),
+                    media_url: img_url,
+                    poster_url: None,
+                    title: clean_title(title_src, "Details.so inspiration"),
+                    notes: desc_src,
+                    source_url: final_url,
+                    source_site: "Details.so".into(),
+                    ext,
+                });
+            }
+        }
+    }
 
     // Platform A: Designeer (designeer.xyz/finds/<slug>)
     if lower_url.contains("designeer.xyz") {
@@ -430,25 +1324,60 @@ pub fn resolve_media_url(raw_url: &str) -> Result<ResolvedMedia, String> {
 
     // Platform D: Pinterest (pinterest.com/pin/... or pin.it/...)
     if lower_url.contains("pinterest.") {
-        let vids = extract_urls_containing(&html, "pinimg.com", &[".mp4"]);
-        let best_vid = vids
-            .iter()
-            .find(|v| v.contains("720p") || v.contains("1080p"))
-            .or_else(|| vids.first())
-            .cloned();
+        let pin_id = extract_pinterest_pin_id(&final_url);
+        let pws = extract_pinterest_pws_data(&html, pin_id.as_deref());
+        let vids = extract_urls_containing(&html, "pinimg.com", &[".mp4", ".webm", ".mov"]);
+        let mut best_vid = pws.mp4_url.clone().or_else(|| {
+            vids.iter()
+                .find(|v| v.contains("720p") || v.contains("1080p"))
+                .or_else(|| vids.first())
+                .cloned()
+        });
+
+        if best_vid.is_none() {
+            let hls_candidate = pws
+                .hls_url
+                .clone()
+                .or_else(|| extract_urls_containing(&html, "pinimg.com", &[".m3u8"]).into_iter().next());
+            if let Some(hls_url) = hls_candidate {
+                let base_no_q = hls_url.split('?').next().unwrap_or(&hls_url);
+                let derived = [
+                    base_no_q.replace("/hls/", "/720p/").replace(".m3u8", ".mp4"),
+                    base_no_q.replace("/iht/hls/", "/mc/720p/").replace(".m3u8", ".mp4"),
+                    base_no_q.replace("/mc/hls/", "/iht/720p/").replace(".m3u8", ".mp4"),
+                    base_no_q.replace("/hls/", "/expmp4/").replace(".m3u8", ".mp4"),
+                ];
+                for candidate in derived {
+                    if candidate == base_no_q || !candidate.ends_with(".mp4") {
+                        continue;
+                    }
+                    if let Some((_, ct_head)) = curl_head_content_type(&candidate) {
+                        if ct_head.starts_with("video/") || ct_head.contains("octet-stream") {
+                            best_vid = Some(candidate);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let title_src = pws.title.as_deref().unwrap_or(og_title.as_str());
+        let desc_src = pws.description.clone().unwrap_or_else(|| og_desc.clone());
+
         if let Some(video_url) = best_vid {
+            let (ext, _) = infer_ext_from_url_or_ct(&video_url, "video/mp4");
             return Ok(ResolvedMedia {
                 kind: "video".into(),
                 media_url: video_url,
-                poster_url: og_image,
-                title: clean_title(&og_title, "Pinterest video"),
-                notes: og_desc,
+                poster_url: pws.poster_url.or(pws.image_url).or(og_image),
+                title: clean_title(title_src, "Pinterest video"),
+                notes: desc_src,
                 source_url: final_url,
                 source_site,
-                ext: "MP4".into(),
+                ext,
             });
         }
-        if let Some(img_url) = og_image.clone() {
+        if let Some(img_url) = pws.image_url.or_else(|| og_image.clone()) {
             let hi_res = img_url
                 .replace("/236x/", "/originals/")
                 .replace("/474x/", "/originals/")
@@ -464,8 +1393,8 @@ pub fn resolve_media_url(raw_url: &str) -> Result<ResolvedMedia, String> {
                 kind: "image".into(),
                 media_url: chosen,
                 poster_url: None,
-                title: clean_title(&og_title, "Pinterest pin"),
-                notes: og_desc,
+                title: clean_title(title_src, "Pinterest pin"),
+                notes: desc_src,
                 source_url: final_url,
                 source_site,
                 ext,
@@ -473,14 +1402,59 @@ pub fn resolve_media_url(raw_url: &str) -> Result<ResolvedMedia, String> {
         }
     }
 
-    // Generic fallback: og:video -> embedded mp4 -> og:image
-    if let Some(video_url) = og_video {
-        let (ext, is_vid) = infer_ext_from_url_or_ct(&video_url, "video/mp4");
+    // Universal website extraction fallback (works on any public URL):
+    // 1. JSON-LD VideoObject
+    let json_ld = extract_json_ld_media(&html, &final_url);
+    if let Some(video_url) = json_ld.video_url.clone() {
+        let resolved_vid = normalize_mux_url(&video_url);
+        let (ext, is_vid) = infer_ext_from_url_or_ct(&resolved_vid, "");
+        if is_vid {
+            let title_src = if !og_title.is_empty() {
+                og_title.as_str()
+            } else {
+                json_ld.title.as_deref().unwrap_or("")
+            };
+            let desc_src = if !og_desc.is_empty() {
+                og_desc
+            } else {
+                json_ld.description.unwrap_or_default()
+            };
+            return Ok(ResolvedMedia {
+                kind: "video".into(),
+                media_url: resolved_vid,
+                poster_url: json_ld
+                    .poster_url
+                    .or_else(|| og_image.clone().filter(|u| !is_likely_junk_image_url(u))),
+                title: clean_title(title_src, &format!("{source_site} video")),
+                notes: desc_src,
+                source_url: final_url,
+                source_site,
+                ext,
+            });
+        }
+    }
+
+    // 2. OpenGraph / Twitter direct video (skipping HTML iframe embed players)
+    if let Some(video_url) = og_video.filter(|u| !is_likely_embed_html_url(u)) {
+        let resolved_vid = normalize_mux_url(&video_url);
+        let (mut ext, mut is_vid) = infer_ext_from_url_or_ct(&resolved_vid, "");
+        if !is_vid {
+            if let Some((_, ct_head)) = curl_head_content_type(&resolved_vid) {
+                if ct_head.starts_with("video/") {
+                    let inferred = infer_ext_from_url_or_ct(&resolved_vid, &ct_head);
+                    ext = inferred.0;
+                    is_vid = inferred.1;
+                }
+            }
+        }
         if is_vid {
             return Ok(ResolvedMedia {
                 kind: "video".into(),
-                media_url: video_url,
-                poster_url: og_image,
+                media_url: resolved_vid,
+                poster_url: og_image
+                    .clone()
+                    .filter(|u| !is_likely_junk_image_url(u))
+                    .or(json_ld.poster_url),
                 title: clean_title(&og_title, &format!("{source_site} video")),
                 notes: og_desc,
                 source_url: final_url,
@@ -490,11 +1464,66 @@ pub fn resolve_media_url(raw_url: &str) -> Result<ResolvedMedia, String> {
         }
     }
 
-    if let Some(img_url) = og_image {
+    // 3. Inline HTML5 <video> / <source> tag
+    if let Some((video_url, inline_poster)) = extract_inline_video(&html, &final_url) {
+        let resolved_vid = normalize_mux_url(&video_url);
+        let (ext, _) = infer_ext_from_url_or_ct(&resolved_vid, "video/mp4");
+        return Ok(ResolvedMedia {
+            kind: "video".into(),
+            media_url: resolved_vid,
+            poster_url: inline_poster
+                .or(json_ld.poster_url)
+                .or_else(|| og_image.clone().filter(|u| !is_likely_junk_image_url(u))),
+            title: clean_title(&og_title, &format!("{source_site} video")),
+            notes: og_desc,
+            source_url: final_url,
+            source_site,
+            ext,
+        });
+    }
+
+    // 4. OpenGraph / Twitter / link[rel=image_src] / JSON-LD image
+    let best_meta_img = og_image
+        .clone()
+        .filter(|u| !is_likely_junk_image_url(u))
+        .or(json_ld.image_url)
+        .or(og_image);
+    if let Some(img_url) = best_meta_img {
         let (ext, _) = infer_ext_from_url_or_ct(&img_url, "image/jpeg");
         return Ok(ResolvedMedia {
             kind: "image".into(),
             media_url: img_url,
+            poster_url: None,
+            title: clean_title(&og_title, &format!("{source_site} image")),
+            notes: og_desc,
+            source_url: final_url,
+            source_site,
+            ext,
+        });
+    }
+
+    // 5. Direct video URL embedded in scripts/hydration JSON
+    let embedded_vids = extract_urls_containing(&html, "", &[".mp4", ".webm", ".mov"]);
+    if let Some(video_url) = embedded_vids.into_iter().next() {
+        let (ext, _) = infer_ext_from_url_or_ct(&video_url, "video/mp4");
+        return Ok(ResolvedMedia {
+            kind: "video".into(),
+            media_url: video_url,
+            poster_url: None,
+            title: clean_title(&og_title, &format!("{source_site} video")),
+            notes: og_desc,
+            source_url: final_url,
+            source_site,
+            ext,
+        });
+    }
+
+    // 6. Largest / hero content <img> fallback
+    if let Some(hero_img) = extract_hero_image_fallback(&html, &final_url) {
+        let (ext, _) = infer_ext_from_url_or_ct(&hero_img, "image/jpeg");
+        return Ok(ResolvedMedia {
+            kind: "image".into(),
+            media_url: hero_img,
             poster_url: None,
             title: clean_title(&og_title, &format!("{source_site} image")),
             notes: og_desc,
@@ -517,13 +1546,92 @@ mod tests {
         assert_eq!(extract_meta(html, "og:title").as_deref(), Some("Gradient Bubble Cluster - Recent"));
         assert_eq!(extract_meta(html, "og:image").as_deref(), Some("https://cdn.recent.design/test.png"));
         assert_eq!(clean_title("Gradient Bubble Cluster - Recent", "Fallback"), "Gradient Bubble Cluster");
+        assert_eq!(
+            clean_title("Arboresens — Footer section design inspiration | Details.so", "Fallback"),
+            "Arboresens - Footer section"
+        );
     }
 
     #[test]
     fn detects_target_platforms() {
+        assert_eq!(detect_source_site("https://www.details.so/inspo/arboresens-48d44b"), "Details.so");
+        assert_eq!(detect_source_site("https://inspiration-library.b-cdn.net/inspo-video/big.mp4"), "Details.so");
+        assert_eq!(detect_source_site("https://www.cosmos.so/e/1673516598"), "Cosmos");
+        assert_eq!(detect_source_site("https://cosmos.co/e/1673516598"), "Cosmos");
+        assert_eq!(extract_cosmos_element_id("https://www.cosmos.so/e/1673516598?ref=1"), Some(1673516598));
+        assert_eq!(extract_cosmos_element_id("https://cosmos.co/e/1673516598"), Some(1673516598));
         assert_eq!(detect_source_site("https://designeer.xyz/finds/abc"), "Designeer");
         assert_eq!(detect_source_site("https://recent.design/i/xyz"), "Recent");
         assert_eq!(detect_source_site("https://savee.com/i/123"), "Savee");
         assert_eq!(detect_source_site("https://www.pinterest.com/pin/456/"), "Pinterest");
+    }
+
+    #[test]
+    fn resolves_relative_urls_and_universal_media() {
+        assert_eq!(
+            resolve_relative_url("/images/hero.webp", "https://example.com/work/project").as_deref(),
+            Some("https://example.com/images/hero.webp")
+        );
+        assert_eq!(
+            resolve_relative_url("//cdn.example.com/clip.mp4", "https://example.com/").as_deref(),
+            Some("https://cdn.example.com/clip.mp4")
+        );
+        assert_eq!(
+            resolve_relative_url("assets/shot.jpg", "https://example.com/blog/post").as_deref(),
+            Some("https://example.com/blog/assets/shot.jpg")
+        );
+        assert_eq!(resolve_relative_url("data:image/png;base64,abc", "https://example.com/"), None);
+
+        let details_vid_html = r#"
+            <script type="application/ld+json">
+              {"@context":"https://schema.org","@type":"VideoObject","name":"Arboresens","contentUrl":"https://inspiration-library.b-cdn.net/inspo-video/big-arboresens.mp4","thumbnailUrl":"https://inspo-sec-9072.b-cdn.net/frame0.webp"}
+            </script>
+            <video data-inspo-hero-media>
+              <source src="https://inspiration-library.b-cdn.net/inspo-video/small-arboresens.mp4" media="(max-width: 768px)">
+              <source src="https://inspiration-library.b-cdn.net/inspo-video/big-arboresens.mp4">
+            </video>
+        "#;
+        let ld = extract_json_ld_media(details_vid_html, "https://www.details.so/inspo/arboresens-48d44b");
+        assert_eq!(
+            ld.video_url.as_deref(),
+            Some("https://inspiration-library.b-cdn.net/inspo-video/big-arboresens.mp4")
+        );
+        let inline = extract_inline_video(details_vid_html, "https://www.details.so/inspo/arboresens-48d44b");
+        assert_eq!(
+            inline.as_ref().map(|(v, _)| v.as_str()),
+            Some("https://inspiration-library.b-cdn.net/inspo-video/big-arboresens.mp4")
+        );
+
+        let generic_img_html = r#"
+            <html><head><title>Minimal Portfolio</title></head><body>
+              <img src="/favicon.ico" width="16" height="16">
+              <img src="/logo.svg">
+              <img srcset="/shots/cover-400.jpg 400w, /shots/cover-1600.jpg 1600w" width="1600" height="1200">
+            </body></html>
+        "#;
+        assert_eq!(extract_html_title(generic_img_html), "Minimal Portfolio");
+        assert_eq!(
+            extract_hero_image_fallback(generic_img_html, "https://studio.example/work").as_deref(),
+            Some("https://studio.example/shots/cover-1600.jpg")
+        );
+
+        let pws_story_html = r#"
+            <script id="__PWS_INITIAL_PROPS__" type="application/json">
+              {"initialReduxState":{"pins":{"987654321":{"title":"Kinetic Loop","story_pin_data":{"pages":[{"blocks":[{"video":{"video_list":{"V_HLSV4":{"url":"https://v1.pinimg.com/videos/iht/hls/aa/bb/cc/abc.m3u8","width":720,"height":1280},"V_720P":{"url":"https://v1.pinimg.com/videos/mc/720p/aa/bb/cc/abc.mp4","width":720,"height":1280,"thumbnail":"https://i.pinimg.com/originals/aa/bb/cc/thumb.jpg"}}}}]}]}}}}}
+            </script>
+        "#;
+        assert_eq!(
+            extract_pinterest_pin_id("https://id.pinterest.com/pin/kinetic-loop--987654321/").as_deref(),
+            Some("987654321")
+        );
+        let pws = extract_pinterest_pws_data(pws_story_html, Some("987654321"));
+        assert_eq!(
+            pws.mp4_url.as_deref(),
+            Some("https://v1.pinimg.com/videos/mc/720p/aa/bb/cc/abc.mp4")
+        );
+        assert_eq!(
+            pws.poster_url.as_deref(),
+            Some("https://i.pinimg.com/originals/aa/bb/cc/thumb.jpg")
+        );
     }
 }

@@ -1173,6 +1173,28 @@ impl VaultDb {
         })
     }
 
+    pub fn update_collection_icon(&mut self, id: &str, new_icon: &str) -> Result<Collection> {
+        let clean_icon = new_icon.trim();
+        let final_icon = if clean_icon.is_empty() { "folder" } else { clean_icon };
+        self.conn.execute(
+            "UPDATE collections SET icon = ?1 WHERE id = ?2 OR name = ?2",
+            params![final_icon, id],
+        )?;
+        self.conn.query_row(
+            "SELECT id, name, parent, icon, sort_order FROM collections WHERE id = ?1 OR name = ?1",
+            params![id],
+            |r| {
+                Ok(Collection {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    parent: r.get(2)?,
+                    icon: r.get(3)?,
+                    sort_order: r.get(4)?,
+                })
+            },
+        )
+    }
+
     pub fn delete_collection(&mut self, id: &str) -> Result<()> {
         let mut child_stmt = self
             .conn
