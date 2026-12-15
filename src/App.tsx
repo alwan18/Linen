@@ -189,8 +189,75 @@ export default function App() {
 
   const [selectedId, setSelectedId] = useState('ed_01');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selectMode, setSelectMode] = useState(false);
+  const [batchColTargetIds, setBatchColTargetIds] = useState<string[] | null>(null);
   const [activeSwatchHex, setActiveSwatchHex] = useState('#6DB8DF');
   const [columns, setColumns] = useState(4);
+  const GRID_SCALE_STOPS = [0, 4, 8, 16, 24] as const;
+  const snapToGridScale = useCallback((v: number): number => {
+    let best: number = GRID_SCALE_STOPS[0];
+    let bestDist = Math.abs(v - best);
+    for (let i = 1; i < GRID_SCALE_STOPS.length; i++) {
+      const candidate = GRID_SCALE_STOPS[i];
+      const dist = Math.abs(v - candidate);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = candidate;
+      }
+    }
+    return best;
+  }, []);
+
+  const [gridGap, setGridGap] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem('kestrel-grid-gap');
+      if (raw !== null && raw !== '') {
+        const saved = Number(raw);
+        if (Number.isFinite(saved)) return snapToGridScale(saved);
+      }
+    } catch {
+      // ignore
+    }
+    return 16;
+  });
+  const [cardRadius, setCardRadius] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem('kestrel-card-radius');
+      if (raw !== null && raw !== '') {
+        const saved = Number(raw);
+        if (Number.isFinite(saved)) return snapToGridScale(saved);
+      }
+    } catch {
+      // ignore
+    }
+    return 24;
+  });
+
+  const handleSetGridGap = useCallback(
+    (next: number) => {
+      const snapped = snapToGridScale(next);
+      setGridGap(snapped);
+      try {
+        localStorage.setItem('kestrel-grid-gap', String(snapped));
+      } catch {
+        // ignore
+      }
+    },
+    [snapToGridScale]
+  );
+
+  const handleSetCardRadius = useCallback(
+    (next: number) => {
+      const snapped = snapToGridScale(next);
+      setCardRadius(snapped);
+      try {
+        localStorage.setItem('kestrel-card-radius', String(snapped));
+      } catch {
+        // ignore
+      }
+    },
+    [snapToGridScale]
+  );
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   // Collapsed by default so single-click Lightbox + clean gallery stay primary (toggle with ⌘I)
   const [inspectorCollapsed, setInspectorCollapsed] = useState(true);
@@ -1480,6 +1547,7 @@ export default function App() {
         setSelectedId(asset.id);
         if (asset.colors[0]) setActiveSwatchHex(asset.colors[0]);
         anchorIdRef.current = asset.id;
+        setSelectMode(true);
         setSelectedIds((prev) =>
           prev.includes(asset.id) ? prev.filter((id) => id !== asset.id) : [...prev, asset.id]
         );
@@ -1488,6 +1556,7 @@ export default function App() {
 
       if (e.shiftKey) {
         e.preventDefault();
+        setSelectMode(true);
         const anchorId = anchorIdRef.current || selectedId;
         const startIdx = filteredAssets.findIndex((a) => a.id === anchorId);
         const endIdx = filteredAssets.findIndex((a) => a.id === asset.id);
@@ -1502,12 +1571,23 @@ export default function App() {
         return;
       }
 
+      if (selectMode) {
+        e.preventDefault();
+        setSelectedId(asset.id);
+        if (asset.colors[0]) setActiveSwatchHex(asset.colors[0]);
+        anchorIdRef.current = asset.id;
+        setSelectedIds((prev) =>
+          prev.includes(asset.id) ? prev.filter((id) => id !== asset.id) : [...prev, asset.id]
+        );
+        return;
+      }
+
       setSelectedIds([]);
       anchorIdRef.current = asset.id;
       const cardEl = e.currentTarget.closest('.asset-card');
       openLightboxFor(asset.id, cardEl ? cardEl.getBoundingClientRect() : e.currentTarget.getBoundingClientRect());
     },
-    [filteredAssets, selectedId, openLightboxFor]
+    [filteredAssets, selectedId, selectMode, openLightboxFor]
   );
 
   // Collection management: create, rename, change icon, delete (confirmed), reorder
@@ -1807,9 +1887,12 @@ export default function App() {
         } else if (profileMenuOpen || addMenuOpen) {
           setProfileMenuOpen(false);
           setAddMenuOpen(false);
-        } else if (selectedIds.length > 0) {
+        } else if (selectedIds.length > 0 || selectMode) {
           e.preventDefault();
           setSelectedIds([]);
+          setSelectMode(false);
+          setBatchColTargetIds(null);
+          setCardColMenu(null);
         } else if (colorFilterHex) {
           setColorFilterHex(null);
         } else if (activeTagFilter) {
@@ -1862,6 +1945,7 @@ export default function App() {
     lightboxOpen,
     collectionMenu,
     profileMenuOpen,
+    selectMode,
     colorFilterHex,
     activeTagFilter,
     selectedIds,
@@ -2478,6 +2562,13 @@ export default function App() {
         <main
           className="gallery-pane"
           aria-label="Asset gallery"
+          data-sharp-corners={cardRadius === 0 ? 'true' : undefined}
+          style={
+            {
+              '--grid-gap': `${gridGap}px`,
+              '--grid-card-radius': `${cardRadius}px`,
+            } as React.CSSProperties
+          }
           onDragOver={(e) => {
             if (
               e.dataTransfer.types.includes(ASSET_DRAG_MIME) ||
@@ -2611,10 +2702,24 @@ export default function App() {
                 totalAssets={folderCount('All Assets')}
                 themeMode={themeMode}
                 columns={columns}
+                gridGap={gridGap}
+                cardRadius={cardRadius}
+                selectMode={selectMode || selectedIds.length > 0}
                 colorFilterHex={colorFilterHex}
                 onOpenChange={setProfileMenuOpen}
                 onAddMenuOpenChange={setAddMenuOpen}
                 onSelectAllAssets={() => selectFolder('All Assets')}
+                onToggleSelectMode={() => {
+                  setCardMenu(null);
+                  setCardColMenu(null);
+                  setBatchColTargetIds(null);
+                  if (selectMode || selectedIds.length > 0) {
+                    setSelectMode(false);
+                    setSelectedIds([]);
+                  } else {
+                    setSelectMode(true);
+                  }
+                }}
                 onOpenVaultSettings={() => setVaultSheetOpen(true)}
                 onChooseFolder={handleChooseVaultFolder}
                 onOpenAddUrl={() => setAddUrlOpen(true)}
@@ -2622,6 +2727,8 @@ export default function App() {
                 onImportFiles={handleImportClick}
                 onSetThemeMode={handleSetThemeMode}
                 onSetColumns={changeColumnsWithFlip}
+                onSetGridGap={handleSetGridGap}
+                onSetCardRadius={handleSetCardRadius}
                 onFilterColor={handleFilterByColor}
                 onSyncNow={handleSyncNow}
               />
@@ -2671,20 +2778,20 @@ export default function App() {
                 </div>
               </div>
             ) : (
-              <div className="masonry-grid">
+              <div className={`masonry-grid ${selectMode || selectedIds.length > 0 ? 'is-select-mode' : ''}`}>
                 {masonryColumns.map((col, ci) => (
                   <div className="masonry-col" key={ci}>
                     {col.map((asset) => {
                       const isDesignOnly = ['FIG', 'SKETCH', 'PAPER', 'PDF'].includes(asset.assetType);
+                      const inSelectMode = selectMode || selectedIds.length > 0;
                       const isBatchSelected = selectedIds.includes(asset.id);
-                      const isBatchDimmed = selectedIds.length > 0 && !isBatchSelected;
                       const isCardMenuOpen = cardMenu?.asset.id === asset.id || cardColMenu?.asset.id === asset.id;
                       const displayCollection = asset.folder || quickSaveFolder || 'Collection';
                       const isSavedToTarget = Boolean(asset.folder) && asset.folder === displayCollection;
                       return (
                         <article
                           key={asset.id}
-                          className={`asset-card ${isBatchSelected ? 'is-batch-selected' : ''} ${isBatchDimmed ? 'is-batch-dimmed' : ''} ${isCardMenuOpen ? 'is-menu-open' : ''}`}
+                          className={`asset-card ${inSelectMode ? 'is-select-mode' : ''} ${isBatchSelected ? 'is-batch-selected' : ''} ${isCardMenuOpen ? 'is-menu-open' : ''}`}
                           data-asset-id={asset.id}
                           style={{ aspectRatio: getAssetAspectRatio(asset) }}
                           draggable
@@ -2701,7 +2808,8 @@ export default function App() {
                           <button
                             type="button"
                             className="card-open-hit"
-                            aria-label={`Open ${asset.title}`}
+                            aria-label={inSelectMode ? `${isBatchSelected ? 'Deselect' : 'Select'} ${asset.title}` : `Open ${asset.title}`}
+                            aria-pressed={inSelectMode ? isBatchSelected : undefined}
                             onClick={(e) => handleCardClick(e, asset)}
                           >
                             {isDesignOnly ? (
@@ -2722,6 +2830,15 @@ export default function App() {
                               />
                             )}
                           </button>
+
+                          {inSelectMode && (
+                            <span
+                              className={`card-select-check ${isBatchSelected ? 'is-checked' : ''}`}
+                              aria-hidden="true"
+                            >
+                              <PhIcon name="check" size={13} />
+                            </span>
+                          )}
 
                           {asset.duration ? (
                             <div className="card-top-badge">
@@ -2834,98 +2951,185 @@ export default function App() {
             )}
           </div>
 
-          {selectedIds.length > 0 && (
-            <div className="bottom-selection-bar" role="toolbar" aria-label="Selection actions">
-              <span className="bar-selected-label">{selectedIds.length} Selected</span>
-              <span className="bar-divider" aria-hidden="true" />
-              {selectedIds.length === 1 && selectedAsset && (
-                <>
+          {(selectMode || selectedIds.length > 0) && (() => {
+            const selectedAssetsList = selectedIds
+              .map((id) => assets.find((a) => a.id === id))
+              .filter((a): a is Asset => Boolean(a));
+            const previewThumbs = selectedAssetsList.slice(-3);
+            const allSelected =
+              filteredAssets.length > 0 && selectedIds.length === filteredAssets.length;
+            const hasSelection = selectedIds.length > 0;
+            const isBatchColOpen = Boolean(batchColTargetIds && cardColMenu);
+            return (
+              <div className="savee-selection-bar" role="toolbar" aria-label="Multi-select actions">
+                <div className="savee-bar-left">
+                  {previewThumbs.length > 0 ? (
+                    <div className="savee-bar-thumbs" aria-hidden="true">
+                      {previewThumbs.map((item, idx) => (
+                        <span
+                          key={item.id}
+                          className="savee-bar-thumb"
+                          style={{
+                            zIndex: idx + 1,
+                            transform:
+                              previewThumbs.length === 1
+                                ? 'none'
+                                : idx === 0
+                                  ? 'rotate(-6deg)'
+                                  : idx === 1
+                                    ? 'rotate(0deg)'
+                                    : 'rotate(5deg)',
+                          }}
+                        >
+                          <AssetMedia
+                            src={resolveAssetSrc(item)}
+                            poster={item.posterUrl}
+                            alt=""
+                            assetType={item.assetType}
+                            mode="thumb"
+                          />
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <span className="savee-bar-cursor-badge" aria-hidden="true">
+                      <PhIcon name="mouse-pointer-2" size={15} />
+                    </span>
+                  )}
+                  <span className="savee-bar-count">
+                    {hasSelection ? `${selectedIds.length} selected` : 'Select items'}
+                  </span>
+                  {filteredAssets.length > 0 && (
+                    <button
+                      type="button"
+                      className="savee-bar-text-btn"
+                      onClick={() => {
+                        if (allSelected) {
+                          setSelectedIds([]);
+                        } else {
+                          setSelectedIds(filteredAssets.map((a) => a.id));
+                        }
+                      }}
+                    >
+                      {allSelected ? 'Clear' : 'Select all'}
+                    </button>
+                  )}
+                </div>
+
+                <div className="savee-bar-actions">
                   <button
-                    className="bar-action-btn pressable"
-                    onClick={() => {
-                      const cardEl = document.querySelector(`.asset-card[data-asset-id="${selectedAsset.id}"]`);
-                      openLightboxFor(selectedAsset.id, cardEl ? cardEl.getBoundingClientRect() : null);
+                    type="button"
+                    className={`savee-bar-pill ${isBatchColOpen ? 'is-active' : ''}`}
+                    disabled={!hasSelection}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (!hasSelection) return;
+                      if (isBatchColOpen) {
+                        setCardColMenu(null);
+                        setBatchColTargetIds(null);
+                        return;
+                      }
+                      const lead = selectedAssetsList[0];
+                      if (!lead) return;
+                      setBatchColTargetIds([...selectedIds]);
+                      setCardColMenu({
+                        asset: { ...lead, folder: '' },
+                        anchorRect: e.currentTarget.getBoundingClientRect(),
+                        triggerEl: e.currentTarget,
+                      });
                     }}
+                    aria-haspopup="dialog"
+                    aria-expanded={isBatchColOpen}
                   >
-                    <PhIcon name="eye" size={13} />
-                    <span>Quick Look</span>
-                    <span className="kbd-hint">Space</span>
+                    <PhIcon name="folder" size={15} />
+                    <span>Add to collection</span>
+                    <CosmosChevron open={isBatchColOpen} size={14} />
                   </button>
-                  <span className="bar-divider" aria-hidden="true" />
-                </>
-              )}
-              <CollectionPicker
-                value="__placeholder__"
-                placeholder="Move to..."
-                collections={collections}
-                onChange={(folder) => handleMoveAssets(selectedIds, folder)}
-                ariaLabel="Move selected assets to collection"
-                dropUp
-                compact
-              />
 
-              {selectedIds.length === 1 && selectedAsset && (
-                <>
-                  <button
-                    className="bar-icon-btn pressable"
-                    onClick={() => handleCopyFile(selectedAsset)}
-                    title="Copy File (⌘C)"
-                    aria-label="Copy file"
-                  >
-                    <PhIcon name="copy" size={13} />
-                  </button>
-                  <button
-                    className="bar-icon-btn pressable"
-                    onClick={() => handleRevealFinder(selectedAsset)}
-                    title="Reveal in Finder"
-                    aria-label="Reveal in Finder"
-                  >
-                    <PhIcon name="export" size={13} />
-                  </button>
-                </>
-              )}
+                  {activeFolder === 'Trash' ? (
+                    <>
+                      <button
+                        type="button"
+                        className="savee-bar-pill"
+                        disabled={!hasSelection}
+                        onClick={() => {
+                          handleTrashAssets(selectedIds, false);
+                          setSelectMode(false);
+                        }}
+                      >
+                        <PhIcon name="arrow-counter-clockwise" size={15} />
+                        <span>Restore</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="savee-bar-pill is-danger"
+                        disabled={!hasSelection}
+                        onClick={() => requestDeletePermanently(selectedIds)}
+                      >
+                        <PhIcon name="trash" size={15} />
+                        <span>Delete</span>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="savee-bar-pill"
+                        disabled={!hasSelection}
+                        onClick={() => {
+                          if (!hasSelection) return;
+                          if (inTauri && selectedAssetsList[0]) {
+                            handleRevealFinder(selectedAssetsList[0]);
+                          } else {
+                            selectedAssetsList.forEach((item, idx) => {
+                              window.setTimeout(() => triggerAssetDownload(item), idx * 140);
+                            });
+                            showToast(
+                              selectedAssetsList.length === 1
+                                ? `Downloading ${selectedAssetsList[0].filename}`
+                                : `Downloading ${selectedAssetsList.length} assets`,
+                              'download-simple'
+                            );
+                          }
+                        }}
+                      >
+                        <PhIcon name="download-simple" size={15} />
+                        <span>Download</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="savee-bar-icon-btn"
+                        disabled={!hasSelection}
+                        onClick={() => {
+                          handleTrashAssets(selectedIds, true);
+                          setSelectMode(false);
+                        }}
+                        title="Move selected to Trash (⌫)"
+                        aria-label="Move selected assets to Trash"
+                      >
+                        <PhIcon name="trash" size={15} />
+                      </button>
+                    </>
+                  )}
 
-              {activeFolder === 'Trash' ? (
-                <>
                   <button
-                    className="bar-action-btn pressable"
-                    onClick={() => handleTrashAssets(selectedIds, false)}
-                    title="Restore from Trash"
+                    type="button"
+                    className="savee-bar-close"
+                    onClick={() => {
+                      setSelectedIds([]);
+                      setSelectMode(false);
+                      setBatchColTargetIds(null);
+                      setCardColMenu(null);
+                    }}
+                    title="Exit multi-select (Esc)"
+                    aria-label="Exit multi-select"
                   >
-                    <PhIcon name="arrow-counter-clockwise" size={13} />
-                    <span>Restore</span>
+                    <PhIcon name="x" size={16} />
                   </button>
-                  <button
-                    className="bar-icon-btn is-danger pressable"
-                    onClick={() => requestDeletePermanently(selectedIds)}
-                    title="Delete Permanently"
-                    aria-label="Delete selected assets permanently"
-                  >
-                    <PhIcon name="trash" size={13} />
-                  </button>
-                </>
-              ) : (
-                <button
-                  className="bar-icon-btn pressable"
-                  onClick={() => handleTrashAssets(selectedIds, true)}
-                  title="Move to Trash (⌫)"
-                  aria-label="Move selected assets to Trash"
-                >
-                  <PhIcon name="trash" size={13} />
-                </button>
-              )}
-
-              <span className="bar-divider" aria-hidden="true" />
-              <button
-                className="bar-icon-btn pressable"
-                onClick={() => setSelectedIds([])}
-                title="Clear Selection (Esc)"
-                aria-label="Clear selection"
-              >
-                <PhIcon name="x" size={12} />
-              </button>
-            </div>
-          )}
+                </div>
+              </div>
+            );
+          })()}
 
           {dragOver && (
             <div className="drop-overlay">
@@ -3129,7 +3333,13 @@ export default function App() {
         assets={assets}
         onSelectCollection={(asset, folder) => {
           if (folder) setQuickSaveFolder(folder);
-          handleMoveAssets([asset.id], folder);
+          const targetIds = batchColTargetIds && batchColTargetIds.length > 0 ? batchColTargetIds : [asset.id];
+          handleMoveAssets(targetIds, folder);
+          if (batchColTargetIds) {
+            setBatchColTargetIds(null);
+            setSelectedIds([]);
+            setSelectMode(false);
+          }
         }}
         onCreateCollectionAndAssign={async (asset, name) => {
           try {
@@ -3140,12 +3350,21 @@ export default function App() {
               setCollections((prev) => [...prev.filter((c) => c.id !== created.id), created]);
             }
             setQuickSaveFolder(targetName);
-            await handleMoveAssets([asset.id], targetName);
+            const targetIds = batchColTargetIds && batchColTargetIds.length > 0 ? batchColTargetIds : [asset.id];
+            await handleMoveAssets(targetIds, targetName);
+            if (batchColTargetIds) {
+              setBatchColTargetIds(null);
+              setSelectedIds([]);
+              setSelectMode(false);
+            }
           } catch {
             showToast('Failed to create collection', 'x', { isError: true });
           }
         }}
-        onClose={() => setCardColMenu(null)}
+        onClose={() => {
+          setCardColMenu(null);
+          setBatchColTargetIds(null);
+        }}
       />
 
       {/* CARD THREE-DOTS ACTION POPOVER (COSMOS-STYLE) */}

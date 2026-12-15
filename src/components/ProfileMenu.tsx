@@ -1,26 +1,14 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { PhIcon } from '../icons';
+import { AppleSlider } from './AppleSlider';
 import type { SyncInfo } from '../types';
 import type { WorkspaceProfile } from './VaultSheet';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
 type PopoverPhase = 'closed' | 'mounting' | 'open' | 'closing';
 
-const PROFILE_COLOR_SWATCHES = [
-  { hex: '#0E0E10', label: 'Obsidian' },
-  { hex: '#6DB8DF', label: 'Cerulean' },
-  { hex: '#806A50', label: 'Warm Oak' },
-  { hex: '#ABB9AD', label: 'Mineral Sage' },
-  { hex: '#0E1D3E', label: 'Deep Cobalt' },
-  { hex: '#E7E2DD', label: 'Warm Chalk' },
-] as const;
-
-const GRID_PRESETS = [
-  { label: 'I', cols: 3, title: 'Large cards (3 columns)' },
-  { label: 'II', cols: 4, title: 'Balanced grid (4 columns)' },
-  { label: 'III', cols: 5, title: 'Compact grid (5 columns)' },
-] as const;
+const GRID_SCALE_STOPS = [0, 4, 8, 16, 24] as const;
 
 interface ProfileMenuProps {
   open: boolean;
@@ -30,10 +18,14 @@ interface ProfileMenuProps {
   totalAssets: number;
   themeMode: ThemeMode;
   columns: number;
+  gridGap: number;
+  cardRadius: number;
+  selectMode: boolean;
   colorFilterHex: string | null;
   onOpenChange: (open: boolean) => void;
   onAddMenuOpenChange: (open: boolean) => void;
   onSelectAllAssets: () => void;
+  onToggleSelectMode: () => void;
   onOpenVaultSettings: () => void;
   onChooseFolder: () => void;
   onOpenAddUrl: () => void;
@@ -41,6 +33,8 @@ interface ProfileMenuProps {
   onImportFiles: () => void;
   onSetThemeMode: (mode: ThemeMode) => void;
   onSetColumns: (cols: number) => void;
+  onSetGridGap: (gap: number) => void;
+  onSetCardRadius: (radius: number) => void;
   onFilterColor: (hex: string) => void;
   onSyncNow: () => void;
 }
@@ -113,10 +107,13 @@ export function ProfileMenu({
   totalAssets,
   themeMode,
   columns,
-  colorFilterHex,
+  gridGap,
+  cardRadius,
+  selectMode,
   onOpenChange,
   onAddMenuOpenChange,
   onSelectAllAssets,
+  onToggleSelectMode,
   onOpenVaultSettings,
   onChooseFolder,
   onOpenAddUrl,
@@ -124,7 +121,8 @@ export function ProfileMenu({
   onImportFiles,
   onSetThemeMode,
   onSetColumns,
-  onFilterColor,
+  onSetGridGap,
+  onSetCardRadius,
   onSyncNow,
 }: ProfileMenuProps) {
   const triggerRef = useRef<HTMLDivElement>(null);
@@ -231,7 +229,7 @@ export function ProfileMenu({
 
   const addPos = useMemo(() => {
     if (!addPop.anchorRect) return null;
-    const menuW = 232;
+    const menuW = 276;
     const pad = 12;
     const left = Math.max(
       pad,
@@ -261,7 +259,6 @@ export function ProfileMenu({
   };
 
   const themeIndex = themeMode === 'light' ? 0 : themeMode === 'dark' ? 1 : 2;
-  const gridIndex = columns <= 3 ? 0 : columns === 4 ? 1 : 2;
 
   const profilePhaseClass =
     profilePop.phase === 'open'
@@ -358,7 +355,7 @@ export function ProfileMenu({
             />
             <button
               type="button"
-              className="cosmos-profile-row"
+              className="cosmos-profile-row cosmos-add-item"
               role="menuitem"
               style={{ '--row-i': 0 } as React.CSSProperties}
               onMouseEnter={(e) => handleRowEnter(e.currentTarget, setAddFollow)}
@@ -368,15 +365,19 @@ export function ProfileMenu({
                 onOpenAddUrl();
               }}
             >
-              <span className="cosmos-profile-row-left">
-                <PhIcon name="link-simple" size={15} />
-                <span>Add from URL</span>
+              <span className="cosmos-add-item-left">
+                <span className="cosmos-add-icon-circle" aria-hidden="true">
+                  <PhIcon name="link-simple" size={19} />
+                </span>
+                <span className="cosmos-add-copy">
+                  <span className="cosmos-add-title">Add from URL</span>
+                  <span className="cosmos-add-sub">Any website, image, or video</span>
+                </span>
               </span>
-              <span className="kbd-hint">⇧⌘U</span>
             </button>
             <button
               type="button"
-              className="cosmos-profile-row"
+              className="cosmos-profile-row cosmos-add-item"
               role="menuitem"
               style={{ '--row-i': 1 } as React.CSSProperties}
               onMouseEnter={(e) => handleRowEnter(e.currentTarget, setAddFollow)}
@@ -386,16 +387,19 @@ export function ProfileMenu({
                 onPasteClipboard();
               }}
             >
-              <span className="cosmos-profile-row-left">
-                <PhIcon name="clipboard" size={15} />
-                <span>Paste Clipboard</span>
+              <span className="cosmos-add-item-left">
+                <span className="cosmos-add-icon-circle" aria-hidden="true">
+                  <PhIcon name="clipboard" size={19} />
+                </span>
+                <span className="cosmos-add-copy">
+                  <span className="cosmos-add-title">Paste Clipboard</span>
+                  <span className="cosmos-add-sub">Copied image or link</span>
+                </span>
               </span>
-              <span className="kbd-hint">⌘V</span>
             </button>
-            <div className="cosmos-profile-divider" />
             <button
               type="button"
-              className="cosmos-profile-row"
+              className="cosmos-profile-row cosmos-add-item"
               role="menuitem"
               style={{ '--row-i': 2 } as React.CSSProperties}
               onMouseEnter={(e) => handleRowEnter(e.currentTarget, setAddFollow)}
@@ -405,11 +409,15 @@ export function ProfileMenu({
                 onImportFiles();
               }}
             >
-              <span className="cosmos-profile-row-left">
-                <PhIcon name="folder" size={15} />
-                <span>Import Files</span>
+              <span className="cosmos-add-item-left">
+                <span className="cosmos-add-icon-circle" aria-hidden="true">
+                  <PhIcon name="folder" size={19} />
+                </span>
+                <span className="cosmos-add-copy">
+                  <span className="cosmos-add-title">Import Files</span>
+                  <span className="cosmos-add-sub">Images, videos, or local files</span>
+                </span>
               </span>
-              <span className="kbd-hint">⌘O</span>
             </button>
           </div>,
           document.body
@@ -526,6 +534,26 @@ export function ProfileMenu({
                 <span>Import from URL</span>
                 <PhIcon name="link-simple" size={16} className="cosmos-profile-row-icon" />
               </button>
+
+              <button
+                type="button"
+                className="cosmos-profile-row"
+                role="menuitemcheckbox"
+                aria-checked={selectMode}
+                style={{ '--row-i': 5 } as React.CSSProperties}
+                onMouseEnter={(e) => handleRowEnter(e.currentTarget, setFollow)}
+                onFocus={(e) => handleRowEnter(e.currentTarget, setFollow)}
+                onClick={() => {
+                  onOpenChange(false);
+                  onToggleSelectMode();
+                }}
+              >
+                <span className="cosmos-profile-row-left">
+                  <span>{selectMode ? 'Exit multi-select' : 'Multi-select'}</span>
+                  {selectMode && <span className="cosmos-profile-count-pill">Active</span>}
+                </span>
+                <PhIcon name="mouse-pointer-2" size={16} className="cosmos-profile-row-icon" />
+              </button>
             </div>
 
             <div className="cosmos-profile-divider" />
@@ -572,53 +600,38 @@ export function ProfileMenu({
                 </div>
               </div>
 
-              <div className="cosmos-control-row">
-                <span className="cosmos-control-label">Grid size</span>
-                <div className="cosmos-segmented" role="group" aria-label="Grid size">
-                  <span
-                    className="cosmos-segmented-thumb"
-                    aria-hidden="true"
-                    style={{ transform: `translate3d(${gridIndex * 100}%, 0, 0)` }}
-                  />
-                  {GRID_PRESETS.map((preset, idx) => {
-                    const active = gridIndex === idx;
-                    return (
-                      <button
-                        key={preset.label}
-                        type="button"
-                        className={`cosmos-segmented-btn is-roman ${active ? 'is-active' : ''}`}
-                        onClick={() => onSetColumns(preset.cols)}
-                        aria-label={preset.title}
-                        aria-pressed={active}
-                        title={preset.title}
-                      >
-                        {preset.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+              <AppleSlider
+                label="Columns"
+                value={columns}
+                min={2}
+                max={6}
+                step={1}
+                valueLabel={String(columns)}
+                onChange={onSetColumns}
+                ariaLabel="Grid columns"
+              />
 
-              <div className="cosmos-control-row">
-                <span className="cosmos-control-label">Color</span>
-                <div className="cosmos-color-swatches" role="group" aria-label="Filter by color">
-                  {PROFILE_COLOR_SWATCHES.map((sw) => {
-                    const active = colorFilterHex?.toLowerCase() === sw.hex.toLowerCase();
-                    return (
-                      <button
-                        key={sw.hex}
-                        type="button"
-                        className={`cosmos-color-dot ${active ? 'is-active' : ''}`}
-                        style={{ background: sw.hex }}
-                        onClick={() => onFilterColor(sw.hex)}
-                        title={active ? `Clear ${sw.label} filter` : `Filter by ${sw.label}`}
-                        aria-label={active ? `Clear ${sw.label} color filter` : `Filter by ${sw.label}`}
-                        aria-pressed={active}
-                      />
-                    );
-                  })}
-                </div>
-              </div>
+              <AppleSlider
+                label="Padding"
+                value={gridGap}
+                min={0}
+                max={24}
+                stops={GRID_SCALE_STOPS}
+                valueLabel={`${gridGap}px`}
+                onChange={onSetGridGap}
+                ariaLabel="Grid spacing padding"
+              />
+
+              <AppleSlider
+                label="Corners"
+                value={cardRadius}
+                min={0}
+                max={24}
+                stops={GRID_SCALE_STOPS}
+                valueLabel={`${cardRadius}px`}
+                onChange={onSetCardRadius}
+                ariaLabel="Card corner radius"
+              />
 
               <button
                 type="button"
