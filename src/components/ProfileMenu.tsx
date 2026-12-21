@@ -2,7 +2,6 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import { createPortal } from 'react-dom';
 import { PhIcon } from '../icons';
 import { AppleSlider } from './AppleSlider';
-import type { SyncInfo } from '../types';
 import type { WorkspaceProfile } from './VaultSheet';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
@@ -13,7 +12,6 @@ const GRID_SCALE_STOPS = [0, 4, 8, 16, 24] as const;
 interface ProfileMenuProps {
   open: boolean;
   addMenuOpen: boolean;
-  sync: SyncInfo;
   profile: WorkspaceProfile;
   totalAssets: number;
   themeMode: ThemeMode;
@@ -21,7 +19,6 @@ interface ProfileMenuProps {
   gridGap: number;
   cardRadius: number;
   selectMode: boolean;
-  colorFilterHex: string | null;
   onOpenChange: (open: boolean) => void;
   onAddMenuOpenChange: (open: boolean) => void;
   onSelectAllAssets: () => void;
@@ -35,8 +32,6 @@ interface ProfileMenuProps {
   onSetColumns: (cols: number) => void;
   onSetGridGap: (gap: number) => void;
   onSetCardRadius: (radius: number) => void;
-  onFilterColor: (hex: string) => void;
-  onSyncNow: () => void;
 }
 
 interface FollowState {
@@ -123,7 +118,6 @@ export function ProfileMenu({
   onSetColumns,
   onSetGridGap,
   onSetCardRadius,
-  onSyncNow,
 }: ProfileMenuProps) {
   const triggerRef = useRef<HTMLDivElement>(null);
   const addTriggerRef = useRef<HTMLButtonElement>(null);
@@ -144,32 +138,61 @@ export function ProfileMenu({
     ready: false,
   });
 
+  const profileFollowRafRef = useRef<number | null>(null);
+  const addFollowRafRef = useRef<number | null>(null);
+  const profileFollowVisibleRef = useRef(false);
+  const addFollowVisibleRef = useRef(false);
+
+  const cancelFollowRaf = (ref: React.MutableRefObject<number | null>) => {
+    if (ref.current !== null) {
+      cancelAnimationFrame(ref.current);
+      ref.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      cancelFollowRaf(profileFollowRafRef);
+      cancelFollowRaf(addFollowRafRef);
+    };
+  }, []);
+
   const resetProfileFollow = useMemo(
-    () => () => setFollow((prev) => ({ ...prev, visible: false, ready: false })),
+    () => () => {
+      cancelFollowRaf(profileFollowRafRef);
+      profileFollowVisibleRef.current = false;
+      setFollow((prev) => ({ ...prev, visible: false, ready: false }));
+    },
     []
   );
   const resetAddFollow = useMemo(
-    () => () => setAddFollow((prev) => ({ ...prev, visible: false, ready: false })),
+    () => () => {
+      cancelFollowRaf(addFollowRafRef);
+      addFollowVisibleRef.current = false;
+      setAddFollow((prev) => ({ ...prev, visible: false, ready: false }));
+    },
     []
   );
 
   const profilePop = useStageshowPopover(open, triggerRef, resetProfileFollow);
   const addPop = useStageshowPopover(addMenuOpen, addTriggerRef, resetAddFollow);
+  const { setAnchorRect: setProfileAnchorRect } = profilePop;
+  const { setAnchorRect: setAddAnchorRect } = addPop;
 
   // Keep open popovers anchored cleanly on window resize
   useEffect(() => {
     if (!open && !addMenuOpen) return;
     const onResize = () => {
       if (open && triggerRef.current) {
-        profilePop.setAnchorRect(triggerRef.current.getBoundingClientRect());
+        setProfileAnchorRect(triggerRef.current.getBoundingClientRect());
       }
       if (addMenuOpen && addTriggerRef.current) {
-        addPop.setAnchorRect(addTriggerRef.current.getBoundingClientRect());
+        setAddAnchorRect(addTriggerRef.current.getBoundingClientRect());
       }
     };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
-  }, [open, addMenuOpen, profilePop, addPop]);
+  }, [open, addMenuOpen, setProfileAnchorRect, setAddAnchorRect]);
 
   // Outside click and Escape dismissal
   useEffect(() => {
@@ -243,19 +266,25 @@ export function ProfileMenu({
 
   const handleRowEnter = (
     el: HTMLElement,
-    setter: React.Dispatch<React.SetStateAction<FollowState>>
+    setter: React.Dispatch<React.SetStateAction<FollowState>>,
+    rafRef: React.MutableRefObject<number | null>,
+    visibleRef: React.MutableRefObject<boolean>
   ) => {
     const y = el.offsetTop;
     const h = el.offsetHeight;
-    setter((prev) => {
-      if (!prev.visible) {
-        requestAnimationFrame(() => {
+    if (!visibleRef.current) {
+      cancelFollowRaf(rafRef);
+      visibleRef.current = true;
+      setter({ y, h, visible: true, ready: false });
+      rafRef.current = requestAnimationFrame(() => {
+        rafRef.current = null;
+        if (visibleRef.current) {
           setter((cur) => (cur.visible ? { ...cur, ready: true } : cur));
-        });
-        return { y, h, visible: true, ready: false };
-      }
-      return { y, h, visible: true, ready: true };
-    });
+        }
+      });
+    } else {
+      setter({ y, h, visible: true, ready: true });
+    }
   };
 
   const themeIndex = themeMode === 'light' ? 0 : themeMode === 'dark' ? 1 : 2;
@@ -324,8 +353,8 @@ export function ProfileMenu({
             onAddMenuOpenChange(false);
             onOpenChange(!open);
           }}
-          title="Kestrel Vault & View Preferences"
-          aria-label="Toggle Kestrel Vault menu"
+          title="Linen Vault & View Preferences"
+          aria-label="Toggle Linen Vault menu"
           aria-haspopup="menu"
           aria-expanded={open}
         >
@@ -358,8 +387,8 @@ export function ProfileMenu({
               className="cosmos-profile-row cosmos-add-item"
               role="menuitem"
               style={{ '--row-i': 0 } as React.CSSProperties}
-              onMouseEnter={(e) => handleRowEnter(e.currentTarget, setAddFollow)}
-              onFocus={(e) => handleRowEnter(e.currentTarget, setAddFollow)}
+              onMouseEnter={(e) => handleRowEnter(e.currentTarget, setAddFollow, addFollowRafRef, addFollowVisibleRef)}
+              onFocus={(e) => handleRowEnter(e.currentTarget, setAddFollow, addFollowRafRef, addFollowVisibleRef)}
               onClick={() => {
                 onAddMenuOpenChange(false);
                 onOpenAddUrl();
@@ -380,8 +409,8 @@ export function ProfileMenu({
               className="cosmos-profile-row cosmos-add-item"
               role="menuitem"
               style={{ '--row-i': 1 } as React.CSSProperties}
-              onMouseEnter={(e) => handleRowEnter(e.currentTarget, setAddFollow)}
-              onFocus={(e) => handleRowEnter(e.currentTarget, setAddFollow)}
+              onMouseEnter={(e) => handleRowEnter(e.currentTarget, setAddFollow, addFollowRafRef, addFollowVisibleRef)}
+              onFocus={(e) => handleRowEnter(e.currentTarget, setAddFollow, addFollowRafRef, addFollowVisibleRef)}
               onClick={() => {
                 onAddMenuOpenChange(false);
                 onPasteClipboard();
@@ -402,8 +431,8 @@ export function ProfileMenu({
               className="cosmos-profile-row cosmos-add-item"
               role="menuitem"
               style={{ '--row-i': 2 } as React.CSSProperties}
-              onMouseEnter={(e) => handleRowEnter(e.currentTarget, setAddFollow)}
-              onFocus={(e) => handleRowEnter(e.currentTarget, setAddFollow)}
+              onMouseEnter={(e) => handleRowEnter(e.currentTarget, setAddFollow, addFollowRafRef, addFollowVisibleRef)}
+              onFocus={(e) => handleRowEnter(e.currentTarget, setAddFollow, addFollowRafRef, addFollowVisibleRef)}
               onClick={() => {
                 onAddMenuOpenChange(false);
                 onImportFiles();
@@ -430,7 +459,7 @@ export function ProfileMenu({
             ref={menuRef}
             className={`cosmos-profile-menu ${profilePhaseClass}`}
             role="menu"
-            aria-label="Kestrel Vault profile menu"
+            aria-label="Linen Vault profile menu"
             aria-hidden={profilePop.phase !== 'open'}
             style={{ left: profilePos.left, top: profilePos.top }}
           >
@@ -449,8 +478,8 @@ export function ProfileMenu({
                 className="cosmos-profile-row"
                 role="menuitem"
                 style={{ '--row-i': 0 } as React.CSSProperties}
-                onMouseEnter={(e) => handleRowEnter(e.currentTarget, setFollow)}
-                onFocus={(e) => handleRowEnter(e.currentTarget, setFollow)}
+                onMouseEnter={(e) => handleRowEnter(e.currentTarget, setFollow, profileFollowRafRef, profileFollowVisibleRef)}
+                onFocus={(e) => handleRowEnter(e.currentTarget, setFollow, profileFollowRafRef, profileFollowVisibleRef)}
                 onClick={() => {
                   onOpenChange(false);
                   onOpenVaultSettings();
@@ -473,8 +502,8 @@ export function ProfileMenu({
                 className="cosmos-profile-row"
                 role="menuitem"
                 style={{ '--row-i': 1 } as React.CSSProperties}
-                onMouseEnter={(e) => handleRowEnter(e.currentTarget, setFollow)}
-                onFocus={(e) => handleRowEnter(e.currentTarget, setFollow)}
+                onMouseEnter={(e) => handleRowEnter(e.currentTarget, setFollow, profileFollowRafRef, profileFollowVisibleRef)}
+                onFocus={(e) => handleRowEnter(e.currentTarget, setFollow, profileFollowRafRef, profileFollowVisibleRef)}
                 onClick={() => {
                   onOpenChange(false);
                   onSelectAllAssets();
@@ -492,8 +521,8 @@ export function ProfileMenu({
                 className="cosmos-profile-row"
                 role="menuitem"
                 style={{ '--row-i': 2 } as React.CSSProperties}
-                onMouseEnter={(e) => handleRowEnter(e.currentTarget, setFollow)}
-                onFocus={(e) => handleRowEnter(e.currentTarget, setFollow)}
+                onMouseEnter={(e) => handleRowEnter(e.currentTarget, setFollow, profileFollowRafRef, profileFollowVisibleRef)}
+                onFocus={(e) => handleRowEnter(e.currentTarget, setFollow, profileFollowRafRef, profileFollowVisibleRef)}
                 onClick={() => {
                   onOpenChange(false);
                   onOpenVaultSettings();
@@ -508,8 +537,8 @@ export function ProfileMenu({
                 className="cosmos-profile-row"
                 role="menuitem"
                 style={{ '--row-i': 3 } as React.CSSProperties}
-                onMouseEnter={(e) => handleRowEnter(e.currentTarget, setFollow)}
-                onFocus={(e) => handleRowEnter(e.currentTarget, setFollow)}
+                onMouseEnter={(e) => handleRowEnter(e.currentTarget, setFollow, profileFollowRafRef, profileFollowVisibleRef)}
+                onFocus={(e) => handleRowEnter(e.currentTarget, setFollow, profileFollowRafRef, profileFollowVisibleRef)}
                 onClick={() => {
                   onOpenChange(false);
                   onChooseFolder();
@@ -524,8 +553,8 @@ export function ProfileMenu({
                 className="cosmos-profile-row"
                 role="menuitem"
                 style={{ '--row-i': 4 } as React.CSSProperties}
-                onMouseEnter={(e) => handleRowEnter(e.currentTarget, setFollow)}
-                onFocus={(e) => handleRowEnter(e.currentTarget, setFollow)}
+                onMouseEnter={(e) => handleRowEnter(e.currentTarget, setFollow, profileFollowRafRef, profileFollowVisibleRef)}
+                onFocus={(e) => handleRowEnter(e.currentTarget, setFollow, profileFollowRafRef, profileFollowVisibleRef)}
                 onClick={() => {
                   onOpenChange(false);
                   onOpenAddUrl();
@@ -541,8 +570,8 @@ export function ProfileMenu({
                 role="menuitemcheckbox"
                 aria-checked={selectMode}
                 style={{ '--row-i': 5 } as React.CSSProperties}
-                onMouseEnter={(e) => handleRowEnter(e.currentTarget, setFollow)}
-                onFocus={(e) => handleRowEnter(e.currentTarget, setFollow)}
+                onMouseEnter={(e) => handleRowEnter(e.currentTarget, setFollow, profileFollowRafRef, profileFollowVisibleRef)}
+                onFocus={(e) => handleRowEnter(e.currentTarget, setFollow, profileFollowRafRef, profileFollowVisibleRef)}
                 onClick={() => {
                   onOpenChange(false);
                   onToggleSelectMode();
@@ -632,18 +661,6 @@ export function ProfileMenu({
                 onChange={onSetCardRadius}
                 ariaLabel="Card corner radius"
               />
-
-              <button
-                type="button"
-                className="cosmos-sync-cta"
-                onClick={() => {
-                  onOpenChange(false);
-                  onSyncNow();
-                }}
-              >
-                <PhIcon name="cloud-check" size={15} />
-                <span>Sync Google Drive</span>
-              </button>
             </div>
           </div>,
           document.body

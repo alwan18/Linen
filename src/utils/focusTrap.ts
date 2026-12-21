@@ -9,9 +9,11 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
 
+const activeTrapStack: Array<RefObject<HTMLElement | null>> = [];
+
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) => !el.hasAttribute('aria-hidden') && el.offsetParent !== null
+    (el) => !el.closest('[aria-hidden="true"], [inert]') && el.getClientRects().length > 0
   );
 }
 
@@ -22,6 +24,7 @@ export function useModalFocusTrap(
 ) {
   useEffect(() => {
     if (!active) return;
+    activeTrapStack.push(containerRef);
     const prevFocused = document.activeElement as HTMLElement | null;
     const container = containerRef.current;
 
@@ -35,6 +38,7 @@ export function useModalFocusTrap(
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (activeTrapStack[activeTrapStack.length - 1] !== containerRef) return;
       if (e.key !== 'Tab' || !containerRef.current) return;
       const focusables = getFocusableElements(containerRef.current);
       if (focusables.length === 0) {
@@ -59,6 +63,8 @@ export function useModalFocusTrap(
     window.addEventListener('keydown', onKeyDown, true);
     return () => {
       window.removeEventListener('keydown', onKeyDown, true);
+      const idx = activeTrapStack.lastIndexOf(containerRef);
+      if (idx !== -1) activeTrapStack.splice(idx, 1);
       if (prevFocused && typeof prevFocused.focus === 'function' && document.contains(prevFocused)) {
         prevFocused.focus();
       }

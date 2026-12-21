@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { PhIcon } from '../icons';
+import { prefersReducedMotion } from '../physics';
 import { AssetImage } from './AssetImage';
 
 export function isVideoType(assetType: string, src?: string): boolean {
@@ -17,6 +18,7 @@ interface AssetMediaProps {
   assetType: string;
   mode: 'card' | 'lightbox' | 'thumb';
   loading?: 'eager' | 'lazy';
+  hovered?: boolean;
   onDimensionsDetected?: (width: number, height: number, durationSec?: number) => void;
 }
 
@@ -28,16 +30,34 @@ export function AssetMedia({
   assetType,
   mode,
   loading = 'eager',
+  hovered,
   onDimensionsDetected,
 }: AssetMediaProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [failed, setFailed] = useState(false);
+  const [posterFailed, setPosterFailed] = useState(false);
 
   useEffect(() => {
     setFailed(false);
   }, [src]);
 
+  useEffect(() => {
+    setPosterFailed(false);
+  }, [poster]);
+
   const video = isVideoType(assetType, src);
+
+  useEffect(() => {
+    if (hovered === undefined || !video || mode !== 'card' || failed) return;
+    const v = videoRef.current;
+    if (!v) return;
+    if (hovered && !prefersReducedMotion()) {
+      v.play().catch(() => {});
+    } else {
+      v.pause();
+      v.currentTime = 0;
+    }
+  }, [hovered, video, mode, src, failed]);
 
   if (!video) {
     return (
@@ -53,16 +73,32 @@ export function AssetMedia({
 
   // Thumbnail mode: show crisp poster image if available, else first video frame
   if (mode === 'thumb') {
-    if (poster) {
-      return <AssetImage src={poster} alt={alt} filename={filename} compact loading={loading} />;
+    if (poster && !posterFailed) {
+      return (
+        <img
+          src={poster}
+          alt={alt}
+          loading={loading}
+          onError={() => setPosterFailed(true)}
+        />
+      );
     }
+    if (failed || !src) {
+      return (
+        <div className="broken-media-fallback is-compact" role="img" aria-label={`Unavailable video: ${alt}`}>
+          <PhIcon name="film-strip" size={14} />
+        </div>
+      );
+    }
+    const thumbSrc = src.includes('#') ? src : `${src}#t=0.001`;
     return (
       <video
-        src={src}
+        src={thumbSrc}
         muted
         playsInline
         preload="metadata"
         className="media-thumb-video"
+        onError={() => setFailed(true)}
       />
     );
   }
@@ -117,17 +153,25 @@ export function AssetMedia({
           onDimensionsDetected?.(v.videoWidth, v.videoHeight, Number.isFinite(v.duration) ? v.duration : undefined);
         }
       }}
-      onMouseEnter={() => {
-        const v = videoRef.current;
-        if (v) v.play().catch(() => {});
-      }}
-      onMouseLeave={() => {
-        const v = videoRef.current;
-        if (v) {
-          v.pause();
-          v.currentTime = 0;
-        }
-      }}
+      onMouseEnter={
+        hovered === undefined
+          ? () => {
+              const v = videoRef.current;
+              if (v && !prefersReducedMotion()) v.play().catch(() => {});
+            }
+          : undefined
+      }
+      onMouseLeave={
+        hovered === undefined
+          ? () => {
+              const v = videoRef.current;
+              if (v) {
+                v.pause();
+                v.currentTime = 0;
+              }
+            }
+          : undefined
+      }
     />
   );
 }

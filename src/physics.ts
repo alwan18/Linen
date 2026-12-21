@@ -64,7 +64,7 @@ export class SpringValue {
     this.target = target;
     if (velocity !== null) this.velocity = velocity;
     if (onUpdate) this.onUpdate = onUpdate;
-    if (onRest) this.onRest = onRest;
+    this.onRest = onRest;
 
     if (prefersReducedMotion()) {
       this.setImmediate(target);
@@ -79,8 +79,12 @@ export class SpringValue {
     this.lastTime = performance.now();
 
     const step = (now: number) => {
-      const dt = Math.min(0.032, (now - this.lastTime) / 1000);
+      const dt = Math.max(0, Math.min(0.032, (now - this.lastTime) / 1000));
       this.lastTime = now;
+      if (dt === 0) {
+        this.raf = requestAnimationFrame(step);
+        return;
+      }
 
       const subSteps = 2;
       const h = dt / subSteps;

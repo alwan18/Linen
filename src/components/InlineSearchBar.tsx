@@ -1,7 +1,7 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { PhIcon } from '../icons';
-import { prefersReducedMotion } from '../physics';
-import { resolveAssetSrc } from '../api/vault';
+import { resolveAssetPoster, resolveAssetSrc } from '../api/vault';
+import { hexToRgb } from '../utils/color';
 import { AssetMedia } from './AssetMedia';
 import type { Asset } from '../types';
 
@@ -18,14 +18,6 @@ interface InlineSearchBarProps {
   onFilterColor: (hex: string) => void;
   onClearRecentViewed: () => void;
   onCopyFile: (asset: Asset) => void;
-}
-
-function hexToRgb(hex: string): [number, number, number] | null {
-  const clean = hex.replace('#', '').trim();
-  if (clean.length !== 6) return null;
-  const n = parseInt(clean, 16);
-  if (Number.isNaN(n)) return null;
-  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 }
 
 export function InlineSearchBar({
@@ -47,75 +39,18 @@ export function InlineSearchBar({
   const rootRef = useRef<HTMLDivElement>(null);
   const barRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-  const widthAnimRef = useRef<Animation | null>(null);
-  const heightAnimRef = useRef<Animation | null>(null);
-  const prevOpenRef = useRef(open);
-  const prevSizeRef = useRef<{ w: number; h: number } | null>(null);
-
-  // Interruptible Bencho + Cosmos symmetrical pill expansion (starts from live on-screen dimensions)
-  useLayoutEffect(() => {
-    const root = rootRef.current;
-    const bar = barRef.current;
-    if (!root || !bar) return;
-
-    const didChange = prevOpenRef.current !== open;
-    prevOpenRef.current = open;
-    if (!didChange || prefersReducedMotion()) {
-      prevSizeRef.current = {
-        w: root.getBoundingClientRect().width,
-        h: bar.getBoundingClientRect().height,
-      };
-      return;
-    }
-
-    const fromW = prevSizeRef.current?.w ?? (open ? 264 : 588);
-    const fromH = prevSizeRef.current?.h ?? (open ? 38 : 50);
-    widthAnimRef.current?.cancel();
-    heightAnimRef.current?.cancel();
-
-    const toW = root.getBoundingClientRect().width;
-    const toH = bar.getBoundingClientRect().height;
-    prevSizeRef.current = { w: toW, h: toH };
-
-    if (Math.abs(fromW - toW) > 1) {
-      widthAnimRef.current = root.animate(
-        [{ width: `${fromW}px` }, { width: `${toW}px` }],
-        {
-          duration: open ? 360 : 280,
-          easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
-        }
-      );
-    }
-    if (Math.abs(fromH - toH) > 1) {
-      heightAnimRef.current = bar.animate(
-        [{ height: `${fromH}px` }, { height: `${toH}px` }],
-        {
-          duration: open ? 240 : 200,
-          easing: 'cubic-bezier(0.33, 0.55, 0.2, 1)',
-        }
-      );
-    }
-  }, [open]);
-
-  // Capture live presentation size before toggling so rapid interrupts reverse from current frame
-  const requestToggle = (nextOpen: boolean) => {
-    if (rootRef.current && barRef.current) {
-      prevSizeRef.current = {
-        w: rootRef.current.getBoundingClientRect().width,
-        h: barRef.current.getBoundingClientRect().height,
-      };
-    }
-    onOpenChange(nextOpen);
-  };
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
 
   // Focus input when opened via ⌘K or click, blur cleanly on close
   useEffect(() => {
     if (open) {
-      requestAnimationFrame(() => inputRef.current?.focus());
-    } else {
-      inputRef.current?.blur();
-      setHighlightIdx(0);
+      const raf = requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+      return () => cancelAnimationFrame(raf);
     }
+    inputRef.current?.blur();
+    setHighlightIdx(0);
+    return undefined;
   }, [open]);
 
   // Click anywhere outside or press Escape smoothly collapses the inline search
@@ -124,14 +59,14 @@ export function InlineSearchBar({
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (rootRef.current && target && !rootRef.current.contains(target)) {
-        requestToggle(false);
+        onOpenChangeRef.current(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        requestToggle(false);
+        onOpenChangeRef.current(false);
       }
     };
     window.addEventListener('mousedown', onPointerDown);
@@ -140,7 +75,7 @@ export function InlineSearchBar({
       window.removeEventListener('mousedown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [open, onOpenChange]);
+  }, [open]);
 
   const scopedAssets = useMemo(() => {
     let list = assets.filter((a) => !a.trashed);
@@ -152,6 +87,8 @@ export function InlineSearchBar({
         const parsed = Date.parse(a.imported.replace(/\//g, '-').replace(' ', 'T'));
         return Number.isNaN(parsed) ? false : now - parsed <= sevenDays;
       });
+    } else if (activeFolder === 'Uncategorized') {
+      list = list.filter((a) => !a.folder);
     } else if (activeFolder === 'Design Files') {
       list = list.filter(
         (a) =>
@@ -161,11 +98,7 @@ export function InlineSearchBar({
           a.assetType === 'MP4' ||
           a.assetType === 'FIG'
       );
-    } else if (
-      activeFolder !== 'All Assets' &&
-      activeFolder !== 'Trash' &&
-      activeFolder !== 'Uncategorized'
-    ) {
+    } else if (activeFolder !== 'All Assets' && activeFolder !== 'Trash') {
       list = list.filter((a) => a.folder === activeFolder || a.collectionGroup === activeFolder);
     }
     return list;
@@ -212,7 +145,7 @@ export function InlineSearchBar({
     if (q) {
       const tokens = q.split(/\s+/).filter(Boolean);
       list = list.filter((a) => {
-        const hay = `${a.title} ${a.filename} ${a.notes} ${a.folder} ${a.tone} ${a.assetType} ${a.colors.join(' ')}`.toLowerCase();
+        const hay = `${a.title} ${a.filename} ${a.folder} ${a.tone} ${a.assetType} ${a.colors.join(' ')}`.toLowerCase();
         return tokens.every((t) => hay.includes(t));
       });
     }
@@ -224,6 +157,9 @@ export function InlineSearchBar({
   const safeHighlight = totalSelectable > 0 ? highlightIdx % totalSelectable : 0;
 
   const hasFilter = Boolean(query.trim());
+  const hasPanelContent =
+    paletteColors.length > 0 || (!hasFilter && recentAssets.length > 0) || hasFilter;
+  const panelOpen = open && hasPanelContent;
 
   return (
     <div
@@ -231,16 +167,18 @@ export function InlineSearchBar({
       className={`inline-search-root ${open ? 'is-open' : ''}`}
       data-open={open ? 'true' : 'false'}
       role="search"
-      aria-label="Search Kestrel Vault"
+      aria-label="Search Linen Vault"
+      onMouseDown={(e) => e.stopPropagation()}
     >
       {/* Top-anchored expanding search pill (never pops up as a centered modal) */}
       <div
         ref={barRef}
         className={`inline-search-bar ${open ? 'is-open' : ''} ${query ? 'has-query' : ''}`}
         onMouseDown={(e) => {
+          e.stopPropagation();
           if (!open) {
             e.preventDefault();
-            requestToggle(true);
+            onOpenChange(true);
           }
         }}
       >
@@ -254,7 +192,7 @@ export function InlineSearchBar({
           aria-label="Search assets"
           aria-expanded={open}
           onFocus={() => {
-            if (!open) requestToggle(true);
+            if (!open) onOpenChange(true);
           }}
           onChange={(e) => {
             onQueryChange(e.target.value);
@@ -268,13 +206,13 @@ export function InlineSearchBar({
               return;
             }
             if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c') {
-              if (!window.getSelection()?.toString() && safeHighlight < suggestionCards.length) {
+              if (hasFilter && !window.getSelection()?.toString() && safeHighlight < suggestionCards.length) {
                 e.preventDefault();
                 onCopyFile(suggestionCards[safeHighlight]);
                 return;
               }
             }
-            if (open && totalSelectable > 0) {
+            if (open && hasFilter && totalSelectable > 0) {
               if (e.key === 'ArrowRight' && e.currentTarget.selectionStart === query.length) {
                 e.preventDefault();
                 setHighlightIdx((i) => (i + 1) % totalSelectable);
@@ -321,8 +259,9 @@ export function InlineSearchBar({
 
       {/* Anchored Suggestions Panel unfolding directly beneath the bar (10px gap) */}
       <div
-        className={`inline-search-panel ${open ? 'is-open' : ''}`}
-        aria-hidden={!open}
+        className={`inline-search-panel ${panelOpen ? 'is-open' : ''}`}
+        aria-hidden={!panelOpen}
+        inert={!panelOpen || undefined}
       >
         {paletteColors.length > 0 && (
           <div className="cmdk-section">
@@ -379,7 +318,7 @@ export function InlineSearchBar({
                 >
                   <AssetMedia
                     src={resolveAssetSrc(asset)}
-                    poster={asset.posterUrl}
+                    poster={resolveAssetPoster(asset)}
                     alt={asset.title}
                     filename={asset.filename}
                     assetType={asset.assetType}
@@ -412,7 +351,7 @@ export function InlineSearchBar({
                     <div className="cmdk-card-thumb">
                       <AssetMedia
                         src={resolveAssetSrc(asset)}
-                        poster={asset.posterUrl}
+                        poster={resolveAssetPoster(asset)}
                         alt={asset.title}
                         filename={asset.filename}
                         assetType={asset.assetType}

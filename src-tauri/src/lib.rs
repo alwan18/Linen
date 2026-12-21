@@ -1,8 +1,9 @@
-mod color;
+pub mod color;
 mod commands;
-mod db;
+pub mod db;
 mod ingest;
-mod models;
+pub mod mcp;
+pub mod models;
 
 use commands::AppState;
 use db::{default_vault_dir, VaultDb};
@@ -34,12 +35,10 @@ fn resolve_seed_dir(app: &tauri::App) -> Option<PathBuf> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let vault_dir = default_vault_dir();
             let seed_dir = resolve_seed_dir(app);
-            let vault_db = VaultDb::open(vault_dir, seed_dir)
-                .expect("Failed to open Kestrel SQLite vault");
+            let vault_db = VaultDb::open(vault_dir, seed_dir)?;
             app.manage(AppState {
                 db: Mutex::new(vault_db),
             });
@@ -66,7 +65,9 @@ pub fn run() {
             commands::copy_file_to_clipboard,
             commands::open_asset_in_app,
             commands::reveal_asset_in_finder,
+            commands::reveal_assets_in_finder,
+            commands::get_mcp_config,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Kestrel");
+        .expect("error while running Linen");
 }

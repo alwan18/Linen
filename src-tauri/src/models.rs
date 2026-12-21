@@ -8,6 +8,7 @@ pub struct Asset {
     pub filename: String,
     pub file_path: String,
     pub seed_url: Option<String>,
+    pub poster_url: Option<String>,
     pub notes: String,
     pub url: String,
     pub dimensions: String,
@@ -42,8 +43,6 @@ pub struct Collection {
 #[serde(rename_all = "camelCase")]
 pub struct SyncInfo {
     pub vault_path: String,
-    pub is_google_drive: bool,
-    pub detected_drive_path: Option<String>,
     pub last_synced_label: String,
     pub total_assets: usize,
 }
@@ -57,6 +56,15 @@ pub struct VaultState {
     pub theme: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpConfigInfo {
+    pub binary_path: String,
+    pub vault_path: String,
+    pub config_json: String,
+    pub binary_built: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetUpdatePayload {
@@ -64,6 +72,8 @@ pub struct AssetUpdatePayload {
     pub title: Option<String>,
     pub notes: Option<String>,
     pub url: Option<String>,
+    pub dimensions: Option<String>,
+    pub duration: Option<String>,
     pub rating: Option<i32>,
     pub folder: Option<String>,
     pub collection_group: Option<String>,

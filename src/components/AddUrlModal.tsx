@@ -1,12 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { PhIcon } from '../icons';
 import { useModalFocusTrap } from '../utils/focusTrap';
-import type { Collection } from '../types';
 
 interface AddUrlModalProps {
-  collections: Collection[];
   defaultFolder: string;
-  onCapture: (urls: string[], folder: string, tags: string[]) => Promise<void> | void;
+  onCapture: (urls: string[], folder: string) => Promise<void> | void;
   onClose: () => void;
 }
 
@@ -29,20 +27,25 @@ export function AddUrlModal({ defaultFolder, onCapture, onClose }: AddUrlModalPr
 
   const modalRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useModalFocusTrap(modalRef, true);
 
   useEffect(() => {
     inputRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [onClose]);
+  }, []);
 
   const parsedUrls = parseInputUrls(urlText);
   const canImport = parsedUrls.length > 0 && !busy;
@@ -52,7 +55,7 @@ export function AddUrlModal({ defaultFolder, onCapture, onClose }: AddUrlModalPr
     if (!canImport) return;
     setBusy(true);
     try {
-      await onCapture(parsedUrls, defaultFolder, []);
+      await onCapture(parsedUrls, defaultFolder);
       onClose();
     } finally {
       setBusy(false);

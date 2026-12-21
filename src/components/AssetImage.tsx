@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { PhIcon } from '../icons';
 
 interface AssetImageProps {
@@ -7,8 +7,6 @@ interface AssetImageProps {
   filename?: string;
   compact?: boolean;
   loading?: 'eager' | 'lazy';
-  className?: string;
-  style?: React.CSSProperties;
 }
 
 export function AssetImage({
@@ -17,8 +15,6 @@ export function AssetImage({
   filename,
   compact = false,
   loading,
-  className,
-  style,
 }: AssetImageProps) {
   const [failed, setFailed] = useState(false);
 
@@ -45,8 +41,6 @@ export function AssetImage({
       src={src}
       alt={alt}
       loading={loading}
-      className={className}
-      style={style}
       onError={() => setFailed(true)}
     />
   );

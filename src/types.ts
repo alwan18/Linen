@@ -35,8 +35,6 @@ export interface Collection {
 
 export interface SyncInfo {
   vaultPath: string;
-  isGoogleDrive: boolean;
-  detectedDrivePath?: string | null;
   lastSyncedLabel: string;
   totalAssets: number;
 }
@@ -48,11 +46,20 @@ export interface VaultState {
   theme: 'dark' | 'light';
 }
 
+export interface McpConfigInfo {
+  binaryPath: string;
+  vaultPath: string;
+  configJson: string;
+  binaryBuilt: boolean;
+}
+
 export interface AssetUpdatePayload {
   id: string;
   title?: string;
   notes?: string;
   url?: string;
+  dimensions?: string;
+  duration?: string | null;
   rating?: number;
   folder?: string;
   collectionGroup?: string;

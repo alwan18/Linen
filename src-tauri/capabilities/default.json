@@ -6,7 +6,7 @@
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
-    "dialog:default",
-    "opener:default"
+    "core:window:allow-is-fullscreen",
+    "dialog:default"
   ]
 }

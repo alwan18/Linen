@@ -66,9 +66,11 @@ pub fn analyze_image_file(path: &Path, ext_upper: &str) -> ImageAnalysis {
     }
 }
 
+type ColorBucket = (u64, u64, u64, u64);
+
 fn extract_palette(img: &image::DynamicImage) -> (Vec<String>, String) {
     let thumb = img.thumbnail(48, 48).to_rgb8();
-    let mut buckets: HashMap<(u8, u8, u8), (u64, u64, u64, u64)> = HashMap::new();
+    let mut buckets: HashMap<(u8, u8, u8), ColorBucket> = HashMap::new();
 
     for px in thumb.pixels() {
         let (r, g, b) = (px[0], px[1], px[2]);
@@ -91,7 +93,7 @@ fn extract_palette(img: &image::DynamicImage) -> (Vec<String>, String) {
             )
         })
         .collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     let mut chosen: Vec<(u8, u8, u8)> = Vec::with_capacity(6);
     for &(_, r, g, b) in &ranked {

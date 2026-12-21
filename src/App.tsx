@@ -1,12 +1,12 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
-import { isTauriRuntime, resolveAssetSrc, vaultApi } from './api/vault';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { isTauriRuntime, resolveAssetPoster, resolveAssetSrc, vaultApi } from './api/vault';
 import { AddUrlModal } from './components/AddUrlModal';
-import { AssetMedia } from './components/AssetMedia';
+import { AssetMedia, isVideoType } from './components/AssetMedia';
 import { CardActionMenu, triggerAssetDownload, type CardMenuAnchor } from './components/CardActionMenu';
 import { CardCollectionMenu, type CardCollectionMenuAnchor } from './components/CardCollectionMenu';
 import { CollectionIconPicker, type IconPickerAnchor } from './components/CollectionIconPicker';
-import { CollectionPicker } from './components/CollectionPicker';
 import { ConfirmDialog, type ConfirmDialogProps } from './components/ConfirmDialog';
 import { CosmosChevron, CosmosHeart } from './components/CosmosHeart';
 import { FluidLightbox } from './components/FluidLightbox';
@@ -15,7 +15,7 @@ import { ProfileMenu, type ThemeMode } from './components/ProfileMenu';
 import { VaultSheet, type WorkspaceProfile } from './components/VaultSheet';
 import { PhIcon } from './icons';
 import { prefersReducedMotion } from './physics';
-import { bestPaletteDistance, COLOR_MATCH_THRESHOLD, getTagPastelClass } from './utils/color';
+import { bestPaletteDistance, COLOR_MATCH_THRESHOLD } from './utils/color';
 import type { Asset, Collection, SyncInfo } from './types';
 
 const NAV_TOP = [
@@ -32,6 +32,30 @@ const SMART_VIEWS = [
 const ASSET_DRAG_MIME = 'application/x-kestrel-assets';
 const COLLECTION_DRAG_MIME = 'application/x-kestrel-collection';
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+const GRID_SCALE_STOPS = [0, 4, 8, 16, 24] as const;
+
+function snapToGridScale(v: number): number {
+  let best: number = GRID_SCALE_STOPS[0];
+  let bestDist = Math.abs(v - best);
+  for (let i = 1; i < GRID_SCALE_STOPS.length; i++) {
+    const candidate = GRID_SCALE_STOPS[i];
+    const dist = Math.abs(v - candidate);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+function revokeBlobUrls(items: Asset[]): void {
+  for (const asset of items) {
+    if (asset.seedUrl?.startsWith('blob:')) URL.revokeObjectURL(asset.seedUrl);
+    if (asset.filePath?.startsWith('blob:') && asset.filePath !== asset.seedUrl) {
+      URL.revokeObjectURL(asset.filePath);
+    }
+  }
+}
 
 interface ToastState {
   msg: string;
@@ -76,7 +100,6 @@ function isWithinLastDays(imported: string, days = 7): boolean {
 function isNonCollectionView(folder: string): boolean {
   return (
     folder === 'All Assets' ||
-    folder === 'All Tags' ||
     folder === 'Uncategorized' ||
     folder === 'Trash' ||
     folder === 'Bookmarks' ||
@@ -135,9 +158,7 @@ export default function App() {
   const [assets, setAssets] = useState<Asset[]>([]);
   const [collections, setCollections] = useState<Collection[]>([]);
   const [sync, setSync] = useState<SyncInfo>({
-    vaultPath: '~/Kestrel Vault',
-    isGoogleDrive: false,
-    detectedDrivePath: null,
+    vaultPath: '~/Linen Vault',
     lastSyncedLabel: '2s ago',
     totalAssets: 0,
   });
@@ -146,18 +167,16 @@ export default function App() {
       const raw = localStorage.getItem('kestrel-workspace-profile');
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<WorkspaceProfile>;
+        const rawName = typeof parsed.workspaceName === 'string' ? parsed.workspaceName.trim() : '';
         return {
-          workspaceName:
-            typeof parsed.workspaceName === 'string' && parsed.workspaceName.trim()
-              ? parsed.workspaceName.trim()
-              : 'Kestrel Vault',
+          workspaceName: rawName && rawName !== 'Kestrel Vault' ? rawName : 'Linen Vault',
           avatarDataUrl: typeof parsed.avatarDataUrl === 'string' ? parsed.avatarDataUrl : null,
         };
       }
     } catch {
       // ignore storage errors
     }
-    return { workspaceName: 'Kestrel Vault', avatarDataUrl: null };
+    return { workspaceName: 'Linen Vault', avatarDataUrl: null };
   });
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     try {
@@ -166,15 +185,14 @@ export default function App() {
     } catch {
       // ignore storage errors
     }
-    return 'dark';
+    return 'system';
   });
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
       const saved = localStorage.getItem('kestrel-theme-mode');
       if (saved === 'light') return 'light';
-      if (saved === 'system') {
-        return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-      }
+      if (saved === 'dark') return 'dark';
+      return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
     } catch {
       // ignore
     }
@@ -182,8 +200,9 @@ export default function App() {
   });
 
   const [activeFolder, setActiveFolder] = useState('All Assets');
+  const activeFolderRef = useRef(activeFolder);
+  activeFolderRef.current = activeFolder;
   const [searchQuery, setSearchQuery] = useState('');
-  const [activeTagFilter, setActiveTagFilter] = useState<string | null>(null);
   const [colorFilterHex, setColorFilterHex] = useState<string | null>(null);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
 
@@ -191,22 +210,7 @@ export default function App() {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [selectMode, setSelectMode] = useState(false);
   const [batchColTargetIds, setBatchColTargetIds] = useState<string[] | null>(null);
-  const [activeSwatchHex, setActiveSwatchHex] = useState('#6DB8DF');
   const [columns, setColumns] = useState(4);
-  const GRID_SCALE_STOPS = [0, 4, 8, 16, 24] as const;
-  const snapToGridScale = useCallback((v: number): number => {
-    let best: number = GRID_SCALE_STOPS[0];
-    let bestDist = Math.abs(v - best);
-    for (let i = 1; i < GRID_SCALE_STOPS.length; i++) {
-      const candidate = GRID_SCALE_STOPS[i];
-      const dist = Math.abs(v - candidate);
-      if (dist < bestDist) {
-        bestDist = dist;
-        best = candidate;
-      }
-    }
-    return best;
-  }, []);
 
   const [gridGap, setGridGap] = useState<number>(() => {
     try {
@@ -218,7 +222,7 @@ export default function App() {
     } catch {
       // ignore
     }
-    return 16;
+    return 8;
   });
   const [cardRadius, setCardRadius] = useState<number>(() => {
     try {
@@ -233,38 +237,29 @@ export default function App() {
     return 24;
   });
 
-  const handleSetGridGap = useCallback(
-    (next: number) => {
-      const snapped = snapToGridScale(next);
-      setGridGap(snapped);
-      try {
-        localStorage.setItem('kestrel-grid-gap', String(snapped));
-      } catch {
-        // ignore
-      }
-    },
-    [snapToGridScale]
-  );
+  const handleSetGridGap = useCallback((next: number) => {
+    const snapped = snapToGridScale(next);
+    setGridGap(snapped);
+    try {
+      localStorage.setItem('kestrel-grid-gap', String(snapped));
+    } catch {
+      // ignore
+    }
+  }, []);
 
-  const handleSetCardRadius = useCallback(
-    (next: number) => {
-      const snapped = snapToGridScale(next);
-      setCardRadius(snapped);
-      try {
-        localStorage.setItem('kestrel-card-radius', String(snapped));
-      } catch {
-        // ignore
-      }
-    },
-    [snapToGridScale]
-  );
+  const handleSetCardRadius = useCallback((next: number) => {
+    const snapped = snapToGridScale(next);
+    setCardRadius(snapped);
+    try {
+      localStorage.setItem('kestrel-card-radius', String(snapped));
+    } catch {
+      // ignore
+    }
+  }, []);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  // Collapsed by default so single-click Lightbox + clean gallery stay primary (toggle with ⌘I)
-  const [inspectorCollapsed, setInspectorCollapsed] = useState(true);
 
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [lightboxInfoOpen, setLightboxInfoOpen] = useState(false);
-  const [lightboxSourceRect, setLightboxSourceRect] = useState<DOMRect | null>(null);
   const [recentViewedIds, setRecentViewedIds] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem('kestrel-recent-viewed');
@@ -284,11 +279,6 @@ export default function App() {
   const [confirmState, setConfirmState] = useState<ConfirmDialogProps | null>(null);
   const [dragOver, setDragOver] = useState(false);
 
-  const [addingTag, setAddingTag] = useState(false);
-  const [tagDraft, setTagDraft] = useState('');
-  const [batchAddingTag, setBatchAddingTag] = useState(false);
-  const [batchTagDraft, setBatchTagDraft] = useState('');
-
   const [addingRootCollection, setAddingRootCollection] = useState(false);
   const [rootCollectionDraft, setRootCollectionDraft] = useState('');
   const [rootCollectionIcon, setRootCollectionIcon] = useState('folder');
@@ -300,17 +290,36 @@ export default function App() {
   const [collectionMenu, setCollectionMenu] = useState<{ col: Collection; x: number; y: number; rowRect: DOMRect } | null>(null);
   const [iconPicker, setIconPicker] = useState<IconPickerAnchor | null>(null);
   const iconPickerOpenRef = useRef(false);
+  const iconPickerRef = useRef<IconPickerAnchor | null>(null);
+  const flipTimersRef = useRef<number[]>([]);
   const rootColInputRef = useRef<HTMLInputElement>(null);
   const subColInputRef = useRef<HTMLInputElement>(null);
   const renameColInputRef = useRef<HTMLInputElement>(null);
   const [cardMenu, setCardMenu] = useState<CardMenuAnchor | null>(null);
   const [cardColMenu, setCardColMenu] = useState<CardCollectionMenuAnchor | null>(null);
-  const [quickSaveFolder, setQuickSaveFolder] = useState<string>('Architecture');
+  const [hoveredVideoCardId, setHoveredVideoCardId] = useState<string | null>(null);
+  const [quickSaveFolder, setQuickSaveFolder] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem('kestrel-quick-save-folder');
+      if (saved) return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'Architecture';
+  });
+  const updateQuickSaveFolder = useCallback((folder: string) => {
+    setQuickSaveFolder(folder);
+    try {
+      localStorage.setItem('kestrel-quick-save-folder', folder);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
   const [dropTargetId, setDropTargetId] = useState<string | null>(null);
   const [draggedCollectionId, setDraggedCollectionId] = useState<string | null>(null);
 
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({
-    Inspiration: true,
+    Inspiration: false,
     'Design Files': false,
   });
 
@@ -328,11 +337,43 @@ export default function App() {
   const sidebarHoverVisibleRef = useRef(false);
   const [sidebarScrollFade, setSidebarScrollFade] = useState({ top: false, bottom: false });
   const galleryScrollRef = useRef<HTMLDivElement>(null);
-  const notesRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const anchorIdRef = useRef<string | null>(null);
 
   const inTauri = isTauriRuntime();
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  useEffect(() => {
+    if (!inTauri) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    const win = getCurrentWindow();
+
+    const syncFullscreen = () => {
+      win
+        .isFullscreen()
+        .then((fs) => {
+          if (!cancelled) setIsFullscreen(fs);
+        })
+        .catch(() => {});
+    };
+
+    syncFullscreen();
+    win
+      .onResized(() => {
+        syncFullscreen();
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [inTauri]);
 
   const scheduleToastDismiss = useCallback((durationMs: number) => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -370,6 +411,7 @@ export default function App() {
 
   const showToast = useCallback(
     (msg: string, icon = 'check', opts?: { isError?: boolean; undo?: () => void }) => {
+      toastHoveredRef.current = false;
       setToast({ msg, icon, isError: opts?.isError, undo: opts?.undo });
       const duration = opts?.undo ? 4200 : opts?.isError ? 3200 : 2200;
       scheduleToastDismiss(duration);
@@ -400,6 +442,16 @@ export default function App() {
         setAssets(st.assets);
         setCollections(st.collections);
         setSync(st.sync);
+        setQuickSaveFolder((prev) => {
+          if (prev && st.collections.some((c) => c.name === prev)) return prev;
+          const fallback = st.collections[0]?.name || '';
+          try {
+            localStorage.setItem('kestrel-quick-save-folder', fallback);
+          } catch {
+            // ignore storage errors
+          }
+          return fallback;
+        });
         const savedMode = (() => {
           try {
             return localStorage.getItem('kestrel-theme-mode');
@@ -407,27 +459,26 @@ export default function App() {
             return null;
           }
         })();
-        if (savedMode === 'system') {
+        if (savedMode === 'light' || savedMode === 'dark') {
+          setThemeMode(savedMode);
+          setTheme(savedMode);
+        } else {
           const sysDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true;
           setThemeMode('system');
           setTheme(sysDark ? 'dark' : 'light');
-        } else {
-          const resolved = st.theme === 'light' ? 'light' : 'dark';
-          setThemeMode(resolved);
-          setTheme(resolved);
         }
         if (st.assets.length > 0) {
           const preferred = st.assets.find((a) => a.id === 'ed_01') || st.assets[0];
           setSelectedId(preferred.id);
-          setActiveSwatchHex(preferred.colors[0] || '#6DB8DF');
         }
       })
       .catch(() => {
-        showToast('Failed to load Kestrel Vault', 'x', { isError: true });
+        showToast('Failed to load Linen Vault', 'x', { isError: true });
       });
   }, [showToast]);
 
   useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
     document.body.setAttribute('data-theme', theme);
   }, [theme]);
 
@@ -461,6 +512,7 @@ export default function App() {
   // Native macOS Drag-and-Drop import via Tauri v2 Webview events
   useEffect(() => {
     if (!inTauri) return;
+    let cancelled = false;
     let unlisten: (() => void) | null = null;
     getCurrentWebview()
       .onDragDropEvent(async (event) => {
@@ -470,13 +522,18 @@ export default function App() {
           setDragOver(false);
         } else if (event.payload.type === 'drop') {
           setDragOver(false);
-          const targetFolder = isNonCollectionView(activeFolder) ? '' : activeFolder;
+          const currentFolder = activeFolderRef.current;
+          const targetFolder = isNonCollectionView(currentFolder) ? '' : currentFolder;
           try {
             const imported = await vaultApi.importPaths(event.payload.paths, targetFolder);
             if (imported.length > 0) {
               setAssets((prev) => [...imported, ...prev]);
               setSelectedId(imported[0].id);
-              setActiveSwatchHex(imported[0].colors[0] || '#6DB8DF');
+              setSync((s) => ({
+                ...s,
+                totalAssets: s.totalAssets + imported.length,
+                lastSyncedLabel: 'Just now',
+              }));
               const destLabel = targetFolder || 'Uncategorized';
               showToast(
                 `Imported ${imported.length} ${imported.length === 1 ? 'asset' : 'assets'} into ${destLabel}`,
@@ -489,24 +546,15 @@ export default function App() {
         }
       })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) fn();
+        else unlisten = fn;
       })
       .catch(() => {});
     return () => {
+      cancelled = true;
       if (unlisten) unlisten();
     };
-  }, [inTauri, activeFolder, showToast]);
-
-  // Unique tag frequency map for All Tags browser
-  const tagStats = useMemo(() => {
-    const counts = new Map<string, number>();
-    assets
-      .filter((a) => !a.trashed)
-      .forEach((a) => {
-        a.tags.forEach((t) => counts.set(t, (counts.get(t) || 0) + 1));
-      });
-    return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  }, [assets]);
+  }, [inTauri, showToast]);
 
   const filteredAssets = useMemo(() => {
     let list = assets.filter((a) => (activeFolder === 'Trash' ? a.trashed : !a.trashed));
@@ -527,14 +575,9 @@ export default function App() {
       list = list.filter((a) => a.assetType === 'SVG' || a.folder === 'Vector SVGs');
     else if (activeFolder === 'Motion Clips')
       list = list.filter((a) => a.assetType === 'MP4' || a.assetType === 'MOV' || !!a.duration || a.folder === 'Motion Clips');
-    else if (activeFolder === 'Uncategorized') list = list.filter((a) => !a.folder || a.tags.length === 0);
-    else if (activeFolder !== 'All Assets' && activeFolder !== 'All Tags' && activeFolder !== 'Trash') {
+    else if (activeFolder === 'Uncategorized') list = list.filter((a) => !a.folder);
+    else if (activeFolder !== 'All Assets' && activeFolder !== 'Trash') {
       list = list.filter((a) => a.folder === activeFolder || a.collectionGroup === activeFolder);
-    }
-
-    if (activeTagFilter) {
-      const targetTag = activeTagFilter.toLowerCase();
-      list = list.filter((a) => a.tags.some((t) => t.toLowerCase() === targetTag));
     }
 
     const q = searchQuery.trim().toLowerCase();
@@ -555,48 +598,24 @@ export default function App() {
     }
 
     return list;
-  }, [assets, activeFolder, activeTagFilter, searchQuery, colorFilterHex]);
+  }, [assets, activeFolder, searchQuery, colorFilterHex]);
+
+  const assetById = useMemo(() => new Map(assets.map((a) => [a.id, a])), [assets]);
+  const assetByIdRef = useRef(assetById);
+  assetByIdRef.current = assetById;
+
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
 
   const selectedAsset = useMemo(
-    () => assets.find((a) => a.id === selectedId) || filteredAssets[0] || assets.find((a) => !a.trashed) || assets[0] || null,
-    [assets, filteredAssets, selectedId]
+    () => assetById.get(selectedId) || filteredAssets[0] || assets.find((a) => !a.trashed) || assets[0] || null,
+    [assetById, assets, filteredAssets, selectedId]
   );
 
   // Clear multi-selection when switching folders
   const selectFolder = useCallback((folder: string) => {
     setActiveFolder(folder);
     setSelectedIds([]);
-    setBatchAddingTag(false);
-    if (folder !== 'All Tags') {
-      setActiveTagFilter(null);
-    }
   }, []);
-
-  // Auto-size Inspector notes textarea (zero scrollbar, ResizeObserver-safe across collapse/expand)
-  useLayoutEffect(() => {
-    const el = notesRef.current;
-    if (!el) return;
-    if (inspectorCollapsed) {
-      el.style.height = '';
-      return;
-    }
-    const resize = () => {
-      if (el.clientWidth < 80) return;
-      el.style.height = 'auto';
-      el.style.height = `${Math.max(36, el.scrollHeight)}px`;
-    };
-    resize();
-    let rafId = 0;
-    const ro = new ResizeObserver(() => {
-      cancelAnimationFrame(rafId);
-      rafId = requestAnimationFrame(() => resize());
-    });
-    ro.observe(el);
-    return () => {
-      cancelAnimationFrame(rafId);
-      ro.disconnect();
-    };
-  }, [selectedAsset?.id, selectedAsset?.notes, inspectorCollapsed]);
 
   // Continuous sliding Follow highlight on Sidebar active row
   const updateSidebarFollow = useCallback((animate: boolean) => {
@@ -739,42 +758,70 @@ export default function App() {
     }
   }, [hideSidebarHoverFollow]);
 
-  // FLIP masonry reflow helper when changing column density
-  const changeColumnsWithFlip = useCallback((nextCols: number) => {
-    const clamped = Math.max(2, Math.min(5, nextCols));
-    const scroll = galleryScrollRef.current;
-    if (!scroll || prefersReducedMotion()) {
-      setColumns(clamped);
-      return;
+  const clearFlipTimers = useCallback(() => {
+    for (const timer of flipTimersRef.current) {
+      window.clearTimeout(timer);
     }
-    const prevRects = new Map<string, DOMRect>();
-    scroll.querySelectorAll<HTMLElement>('.asset-card[data-asset-id]').forEach((el) => {
-      prevRects.set(el.dataset.assetId || '', el.getBoundingClientRect());
-    });
-    setColumns(clamped);
-    requestAnimationFrame(() => {
-      scroll.querySelectorAll<HTMLElement>('.asset-card[data-asset-id]').forEach((el) => {
-        const prev = prevRects.get(el.dataset.assetId || '');
-        if (!prev) return;
-        const next = el.getBoundingClientRect();
-        const dx = prev.left - next.left;
-        const dy = prev.top - next.top;
-        const sx = prev.width / Math.max(1, next.width);
-        const sy = prev.height / Math.max(1, next.height);
-        if (Math.abs(dx) < 1 && Math.abs(dy) < 1 && Math.abs(sx - 1) < 0.01) return;
-        el.style.transition = 'none';
-        el.style.transformOrigin = 'top left';
-        el.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`;
-        el.getBoundingClientRect();
-        el.style.transition = 'transform 260ms var(--ease-out-fast)';
-        el.style.transform = '';
-        window.setTimeout(() => {
-          el.style.transition = '';
-          el.style.transformOrigin = '';
-        }, 290);
-      });
-    });
+    flipTimersRef.current = [];
   }, []);
+
+  useEffect(() => clearFlipTimers, [clearFlipTimers]);
+
+  // FLIP masonry reflow helper when changing column density
+  const changeColumnsWithFlip = useCallback(
+    (nextCols: number) => {
+      const clamped = Math.max(2, Math.min(5, nextCols));
+      const scroll = galleryScrollRef.current;
+      clearFlipTimers();
+      if (!scroll || prefersReducedMotion()) {
+        setColumns(clamped);
+        return;
+      }
+      const prevRects = new Map<string, DOMRect>();
+      scroll.querySelectorAll<HTMLElement>('.asset-card[data-asset-id]').forEach((el) => {
+        prevRects.set(el.dataset.assetId || '', el.getBoundingClientRect());
+      });
+      setColumns(clamped);
+      requestAnimationFrame(() => {
+        const moved: Array<{ el: HTMLElement; dx: number; dy: number; sx: number; sy: number }> = [];
+        // Batch reads first
+        scroll.querySelectorAll<HTMLElement>('.asset-card[data-asset-id]').forEach((el) => {
+          const prev = prevRects.get(el.dataset.assetId || '');
+          if (!prev) return;
+          const next = el.getBoundingClientRect();
+          const dx = prev.left - next.left;
+          const dy = prev.top - next.top;
+          const sx = prev.width / Math.max(1, next.width);
+          const sy = prev.height / Math.max(1, next.height);
+          if (Math.abs(dx) < 1 && Math.abs(dy) < 1 && Math.abs(sx - 1) < 0.01) return;
+          moved.push({ el, dx, dy, sx, sy });
+        });
+        if (moved.length === 0) return;
+        // Batch initial transforms
+        for (const { el, dx, dy, sx, sy } of moved) {
+          el.style.transition = 'none';
+          el.style.transformOrigin = 'top left';
+          el.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`;
+        }
+        // Single forced reflow for all cards
+        void scroll.offsetHeight;
+        // Batch transition play
+        for (const { el } of moved) {
+          el.style.transition = 'transform 260ms var(--ease-out-fast)';
+          el.style.transform = '';
+        }
+        const timer = window.setTimeout(() => {
+          for (const { el } of moved) {
+            el.style.transition = '';
+            el.style.transformOrigin = '';
+          }
+          flipTimersRef.current = [];
+        }, 290);
+        flipTimersRef.current = [timer];
+      });
+    },
+    [clearFlipTimers]
+  );
 
   const applyParentDepth = useCallback((progress: number) => {
     const win = windowRef.current;
@@ -791,7 +838,7 @@ export default function App() {
   const handleUpdateProfile = useCallback(
     (next: WorkspaceProfile, toastMessage?: string) => {
       const normalized: WorkspaceProfile = {
-        workspaceName: next.workspaceName.trim() || 'Kestrel Vault',
+        workspaceName: next.workspaceName.trim() || 'Linen Vault',
         avatarDataUrl: next.avatarDataUrl || null,
       };
       setProfile(normalized);
@@ -833,6 +880,10 @@ export default function App() {
     if (w <= 0 || h <= 0) return;
     const nextDim = `${w}×${h}`;
     const nextDur = durationSec && Number.isFinite(durationSec) ? formatDurationSec(durationSec) : null;
+    const current = assetByIdRef.current.get(assetId);
+    if (current && current.dimensions === nextDim && (!nextDur || current.duration === nextDur)) {
+      return;
+    }
     setAssets((prev) =>
       prev.map((a) => {
         if (a.id !== assetId) return a;
@@ -845,6 +896,12 @@ export default function App() {
         };
       })
     );
+    const payload: { id: string; dimensions: string; duration?: string } = {
+      id: assetId,
+      dimensions: nextDim,
+    };
+    if (nextDur) payload.duration = nextDur;
+    vaultApi.updateAsset(payload).catch(() => {});
   }, []);
 
   const handleCaptureUrls = useCallback(
@@ -889,10 +946,11 @@ export default function App() {
         const addedIds = new Set(added.map((a) => a.id));
         setAssets((prev) => [...added, ...prev.filter((a) => !addedIds.has(a.id))]);
         setSelectedId(added[0].id);
-        if (added[0].colors[0]) setActiveSwatchHex(added[0].colors[0]);
         setSync((s) => ({ ...s, totalAssets: s.totalAssets + added.length, lastSyncedLabel: 'Just now' }));
         const undoFn = async () => {
           setAssets((prev) => prev.filter((a) => !addedIds.has(a.id)));
+          setSync((s) => ({ ...s, totalAssets: Math.max(0, s.totalAssets - added.length) }));
+          revokeBlobUrls(added);
           if (inTauri) {
             await Promise.all(added.map((a) => vaultApi.deleteAssetPermanently(a.id)));
           }
@@ -938,10 +996,11 @@ export default function App() {
         const addedIds = new Set(added.map((a) => a.id));
         setAssets((prev) => [...added, ...prev.filter((a) => !addedIds.has(a.id))]);
         setSelectedId(added[0].id);
-        if (added[0].colors[0]) setActiveSwatchHex(added[0].colors[0]);
         setSync((s) => ({ ...s, totalAssets: s.totalAssets + added.length, lastSyncedLabel: 'Just now' }));
         const undoFn = async () => {
           setAssets((prev) => prev.filter((a) => !addedIds.has(a.id)));
+          setSync((s) => ({ ...s, totalAssets: Math.max(0, s.totalAssets - added.length) }));
+          revokeBlobUrls(added);
           if (inTauri) {
             await Promise.all(added.map((a) => vaultApi.deleteAssetPermanently(a.id)));
           }
@@ -1015,9 +1074,27 @@ export default function App() {
   }, [handleCaptureFiles, handleCaptureUrls, showToast]);
 
   // Global ⌘V Paste Capture (copied images, screenshots, or Savee/Designeer/Recent/Pinterest URLs)
+  const pasteGuardRef = useRef({
+    addUrlOpen,
+    confirmState,
+    cmdkOpen,
+    vaultSheetOpen,
+    handleCaptureFiles,
+    handleCaptureUrls,
+  });
+  pasteGuardRef.current = {
+    addUrlOpen,
+    confirmState,
+    cmdkOpen,
+    vaultSheetOpen,
+    handleCaptureFiles,
+    handleCaptureUrls,
+  };
+
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
-      if (addUrlOpen || confirmState || cmdkOpen || vaultSheetOpen) return;
+      const ctx = pasteGuardRef.current;
+      if (ctx.addUrlOpen || ctx.confirmState || ctx.cmdkOpen || ctx.vaultSheetOpen) return;
       const target = e.target as HTMLElement | null;
       if (target && (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.isContentEditable)) return;
 
@@ -1035,7 +1112,7 @@ export default function App() {
       }
       if (mediaFiles.length > 0) {
         e.preventDefault();
-        handleCaptureFiles(mediaFiles);
+        ctx.handleCaptureFiles(mediaFiles);
         return;
       }
 
@@ -1043,7 +1120,7 @@ export default function App() {
       const urls = extractUrlsFromText(plain);
       if (urls.length > 0) {
         e.preventDefault();
-        handleCaptureUrls(urls);
+        ctx.handleCaptureUrls(urls);
         return;
       }
 
@@ -1052,13 +1129,13 @@ export default function App() {
         const htmlUrl = extractUrlFromHtml(html);
         if (htmlUrl) {
           e.preventDefault();
-          handleCaptureUrls([htmlUrl]);
+          ctx.handleCaptureUrls([htmlUrl]);
         }
       }
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [addUrlOpen, confirmState, cmdkOpen, vaultSheetOpen, handleCaptureFiles, handleCaptureUrls]);
+  }, []);
 
   const handleImportClick = useCallback(async () => {
     setAddMenuOpen(false);
@@ -1072,7 +1149,6 @@ export default function App() {
       if (imported.length > 0) {
         setAssets((prev) => [...imported, ...prev]);
         setSelectedId(imported[0].id);
-        setActiveSwatchHex(imported[0].colors[0] || '#6DB8DF');
         setSync((s) => ({ ...s, totalAssets: s.totalAssets + imported.length, lastSyncedLabel: 'Just now' }));
         const destLabel = targetFolder || 'Uncategorized';
         showToast(
@@ -1090,7 +1166,7 @@ export default function App() {
       const updated = await vaultApi.syncNow();
       if (updated) setSync(updated);
       else setSync((s) => ({ ...s, lastSyncedLabel: 'Just now' }));
-      showToast('Kestrel Vault synced', 'cloud-check');
+      showToast('Linen Vault synced', 'cloud-check');
     } catch {
       showToast('Sync failed. Check vault folder permissions.', 'x', { isError: true });
     }
@@ -1103,7 +1179,7 @@ export default function App() {
         setAssets(st.assets);
         setCollections(st.collections);
         setSync(st.sync);
-        showToast('Switched Kestrel Vault folder', 'folder');
+        showToast('Switched Linen Vault folder', 'folder');
         setVaultSheetOpen(false);
       } else if (!inTauri) {
         showToast('Folder picker runs in the macOS desktop app', 'folder');
@@ -1139,6 +1215,8 @@ export default function App() {
           title: patch.title,
           notes: patch.notes,
           url: patch.url,
+          dimensions: patch.dimensions,
+          duration: patch.duration,
           rating: patch.rating,
           folder: patch.folder,
           collectionGroup: patch.collectionGroup,
@@ -1280,6 +1358,7 @@ export default function App() {
     async (ids: string[]) => {
       if (ids.length === 0) return;
       const idSet = new Set(ids);
+      const removed = assets.filter((a) => idSet.has(a.id));
       const backup = assets;
       setAssets((prev) => prev.filter((a) => !idSet.has(a.id)));
       setSelectedIds([]);
@@ -1288,6 +1367,8 @@ export default function App() {
 
       try {
         await Promise.all(ids.map((id) => vaultApi.deleteAssetPermanently(id)));
+        revokeBlobUrls(removed);
+        setSync((s) => ({ ...s, totalAssets: Math.max(0, s.totalAssets - removed.length) }));
         showToast(
           ids.length === 1 ? 'Deleted permanently' : `Deleted ${ids.length} assets permanently`,
           'trash'
@@ -1303,7 +1384,7 @@ export default function App() {
   const requestDeletePermanently = useCallback(
     (ids: string[]) => {
       if (ids.length === 0) return;
-      const first = assets.find((a) => a.id === ids[0]);
+      const first = assetById.get(ids[0]);
       const title = ids.length === 1 ? 'Delete permanently?' : `Delete ${ids.length} assets permanently?`;
       const description =
         ids.length === 1 && first
@@ -1321,17 +1402,20 @@ export default function App() {
         },
       });
     },
-    [assets, executeDeletePermanently]
+    [assetById, executeDeletePermanently]
   );
 
   const executeEmptyTrash = useCallback(async () => {
-    const trashedCount = assets.filter((a) => a.trashed).length;
+    const trashedItems = assets.filter((a) => a.trashed);
+    const trashedCount = trashedItems.length;
     if (trashedCount === 0) return;
     const backup = assets;
     setAssets((prev) => prev.filter((a) => !a.trashed));
     setSelectedIds([]);
     try {
       await vaultApi.emptyTrash();
+      revokeBlobUrls(trashedItems);
+      setSync((s) => ({ ...s, totalAssets: Math.max(0, s.totalAssets - trashedCount) }));
       showToast(`Emptied ${trashedCount} ${trashedCount === 1 ? 'item' : 'items'} from Trash`, 'trash');
     } catch {
       setAssets(backup);
@@ -1354,66 +1438,6 @@ export default function App() {
       },
     });
   }, [assets, executeEmptyTrash]);
-
-  const handleAddTag = useCallback(
-    async (assetId: string, raw: string, silent = false) => {
-      const clean = raw.trim().replace(/^#+/, '');
-      if (!clean) return;
-      const backup = assets;
-      try {
-        const persisted = await vaultApi.addTag(assetId, clean);
-        setAssets((prev) =>
-          prev.map((a) => {
-            if (a.id !== assetId) return a;
-            if (persisted) return { ...a, tags: persisted };
-            if (a.tags.some((t) => t.toLowerCase() === clean.toLowerCase())) return a;
-            return { ...a, tags: [...a.tags, clean] };
-          })
-        );
-        if (!silent) showToast(`Added tag "${clean}"`, 'tag');
-      } catch {
-        setAssets(backup);
-        if (!silent) showToast('Failed to add tag', 'x', { isError: true });
-      }
-    },
-    [assets, showToast]
-  );
-
-  const handleBatchAddTag = useCallback(
-    async (raw: string) => {
-      const clean = raw.trim().replace(/^#+/, '');
-      if (!clean || selectedIds.length === 0) return;
-      try {
-        await Promise.all(selectedIds.map((id) => handleAddTag(id, clean, true)));
-        showToast(
-          `Tagged ${selectedIds.length} ${selectedIds.length === 1 ? 'asset' : 'assets'} with #${clean}`,
-          'tag'
-        );
-      } catch {
-        showToast('Failed to tag selected assets', 'x', { isError: true });
-      }
-    },
-    [selectedIds, handleAddTag, showToast]
-  );
-
-  const handleRemoveTag = useCallback(
-    async (assetId: string, tag: string) => {
-      const backup = assets;
-      setAssets((prev) =>
-        prev.map((a) => (a.id === assetId ? { ...a, tags: a.tags.filter((t) => t !== tag) } : a))
-      );
-      try {
-        const persisted = await vaultApi.removeTag(assetId, tag);
-        if (persisted) {
-          setAssets((prev) => prev.map((a) => (a.id === assetId ? { ...a, tags: persisted } : a)));
-        }
-      } catch {
-        setAssets(backup);
-        showToast('Failed to remove tag', 'x', { isError: true });
-      }
-    },
-    [assets, showToast]
-  );
 
   const handleCopyFile = useCallback(
     async (asset: Asset) => {
@@ -1439,18 +1463,6 @@ export default function App() {
     [showToast]
   );
 
-  const handleOpenAsset = useCallback(
-    async (asset: Asset) => {
-      try {
-        await vaultApi.openAsset(asset.id);
-        showToast(`Opened ${asset.filename}`, 'arrow-square-out');
-      } catch {
-        showToast('Could not open file', 'x', { isError: true });
-      }
-    },
-    [showToast]
-  );
-
   const handleRevealFinder = useCallback(
     async (asset: Asset) => {
       try {
@@ -1463,43 +1475,46 @@ export default function App() {
     [showToast]
   );
 
-  const handleFilterByColor = useCallback(
-    (hex: string) => {
-      setColorFilterHex((prev) => {
-        const next = prev?.toLowerCase() === hex.toLowerCase() ? null : hex;
-        if (next) showToast(`Matching colors near ${next}`, 'swatches');
-        else showToast('Color filter cleared', 'x');
-        return next;
-      });
+  const handleRevealMultipleInFinder = useCallback(
+    async (items: Asset[]) => {
+      if (items.length === 0) return;
+      try {
+        await vaultApi.revealAssetsInFinder(items.map((a) => a.filePath));
+        showToast(
+          items.length === 1
+            ? `Revealed ${items[0].filename} in Finder`
+            : `Revealed ${items.length} assets in Finder`,
+          'export'
+        );
+      } catch {
+        showToast('Could not reveal files in Finder', 'x', { isError: true });
+      }
     },
     [showToast]
   );
 
-  const handleFilterByTag = useCallback(
-    (tag: string) => {
-      setActiveFolder('All Tags');
-      setActiveTagFilter(tag);
-      setSelectedIds([]);
-      showToast(`Filtered by #${tag}`, 'tag');
+  const handleFilterByColor = useCallback(
+    (hex: string) => {
+      const next = colorFilterHex?.toLowerCase() === hex.toLowerCase() ? null : hex;
+      setColorFilterHex(next);
+      if (next) showToast(`Matching colors near ${next}`, 'swatches');
+      else showToast('Color filter cleared', 'x');
     },
-    [showToast]
+    [colorFilterHex, showToast]
   );
 
   const stepAsset = useCallback(
-    (delta: number, syncMultiSelection = false, extendSelection = false) => {
+    (delta: number, scrollIntoView = false, extendSelection = false) => {
       if (!filteredAssets.length) return;
       const idx = filteredAssets.findIndex((a) => a.id === selectedId);
       const baseIdx = idx === -1 ? (delta > 0 ? -1 : 0) : idx;
       const next = filteredAssets[(baseIdx + delta + filteredAssets.length) % filteredAssets.length];
       setSelectedId(next.id);
-      setActiveSwatchHex(next.colors[0] || '#6DB8DF');
-      if (syncMultiSelection) {
-        if (extendSelection) {
-          setSelectedIds((prev) => (prev.includes(next.id) ? prev : [...prev, next.id]));
-        } else {
-          setSelectedIds([next.id]);
-          anchorIdRef.current = next.id;
-        }
+      if (extendSelection) {
+        setSelectMode(true);
+        setSelectedIds((prev) => (prev.includes(next.id) ? prev : [...prev, next.id]));
+      }
+      if (scrollIntoView) {
         const cardEl = galleryScrollRef.current?.querySelector<HTMLElement>(`.asset-card[data-asset-id="${next.id}"]`);
         cardEl?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
       }
@@ -1529,23 +1544,16 @@ export default function App() {
     }
   }, []);
 
-  const openLightboxFor = useCallback(
-    (assetId: string, rect: DOMRect | null) => {
-      setSelectedId(assetId);
-      const hit = assets.find((a) => a.id === assetId);
-      if (hit?.colors[0]) setActiveSwatchHex(hit.colors[0]);
-      setLightboxSourceRect(rect);
-      setLightboxOpen(true);
-    },
-    [assets]
-  );
+  const openLightboxFor = useCallback((assetId: string) => {
+    setSelectedId(assetId);
+    setLightboxOpen(true);
+  }, []);
 
   const handleCardClick = useCallback(
     (e: React.MouseEvent<HTMLElement>, asset: Asset) => {
       if (e.metaKey || e.ctrlKey) {
         e.preventDefault();
         setSelectedId(asset.id);
-        if (asset.colors[0]) setActiveSwatchHex(asset.colors[0]);
         anchorIdRef.current = asset.id;
         setSelectMode(true);
         setSelectedIds((prev) =>
@@ -1567,14 +1575,12 @@ export default function App() {
           setSelectedIds([asset.id]);
         }
         setSelectedId(asset.id);
-        if (asset.colors[0]) setActiveSwatchHex(asset.colors[0]);
         return;
       }
 
       if (selectMode) {
         e.preventDefault();
         setSelectedId(asset.id);
-        if (asset.colors[0]) setActiveSwatchHex(asset.colors[0]);
         anchorIdRef.current = asset.id;
         setSelectedIds((prev) =>
           prev.includes(asset.id) ? prev.filter((id) => id !== asset.id) : [...prev, asset.id]
@@ -1584,8 +1590,7 @@ export default function App() {
 
       setSelectedIds([]);
       anchorIdRef.current = asset.id;
-      const cardEl = e.currentTarget.closest('.asset-card');
-      openLightboxFor(asset.id, cardEl ? cardEl.getBoundingClientRect() : e.currentTarget.getBoundingClientRect());
+      openLightboxFor(asset.id);
     },
     [filteredAssets, selectedId, selectMode, openLightboxFor]
   );
@@ -1609,19 +1614,44 @@ export default function App() {
     [collections, showToast]
   );
 
-  const openIconPicker = useCallback((anchor: IconPickerAnchor) => {
-    iconPickerOpenRef.current = true;
-    setIconPicker(anchor);
-  }, []);
-
   const closeIconPicker = useCallback(() => {
     iconPickerOpenRef.current = false;
+    iconPickerRef.current = null;
     setIconPicker(null);
     requestAnimationFrame(() => {
       if (rootColInputRef.current) rootColInputRef.current.focus();
       else if (subColInputRef.current) subColInputRef.current.focus();
       else if (renameColInputRef.current) renameColInputRef.current.focus();
     });
+  }, []);
+
+  const openIconPicker = useCallback(
+    (anchor: IconPickerAnchor) => {
+      if (anchor.triggerEl && iconPickerRef.current?.triggerEl === anchor.triggerEl) {
+        closeIconPicker();
+        return;
+      }
+      iconPickerOpenRef.current = true;
+      iconPickerRef.current = anchor;
+      setIconPicker(anchor);
+    },
+    [closeIconPicker]
+  );
+
+  const handleIconPickerBtnMouseDown = useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    iconPickerOpenRef.current = true;
+    const resetIfUnopened = () => {
+      window.removeEventListener('mouseup', resetIfUnopened);
+      window.removeEventListener('pointercancel', resetIfUnopened);
+      window.setTimeout(() => {
+        if (!iconPickerRef.current) {
+          iconPickerOpenRef.current = false;
+        }
+      }, 0);
+    };
+    window.addEventListener('mouseup', resetIfUnopened, { once: true });
+    window.addEventListener('pointercancel', resetIfUnopened, { once: true });
   }, []);
 
   const commitNewRootCollection = async () => {
@@ -1634,7 +1664,9 @@ export default function App() {
     if (!clean) return;
     try {
       const col = await vaultApi.createCollection(clean, null, chosenIcon);
-      await vaultApi.updateCollectionIcon(col.id, chosenIcon).catch(() => {});
+      if (!inTauri) {
+        await vaultApi.updateCollectionIcon(col.id, chosenIcon).catch(() => {});
+      }
       setCollections((prev) => [...prev.filter((c) => c.id !== col.id), { ...col, icon: chosenIcon }]);
       selectFolder(col.name);
       showToast(`Created collection "${col.name}"`, chosenIcon);
@@ -1653,7 +1685,9 @@ export default function App() {
     if (!clean) return;
     try {
       const col = await vaultApi.createCollection(clean, parentName, chosenIcon);
-      await vaultApi.updateCollectionIcon(col.id, chosenIcon).catch(() => {});
+      if (!inTauri) {
+        await vaultApi.updateCollectionIcon(col.id, chosenIcon).catch(() => {});
+      }
       setCollections((prev) => [...prev.filter((c) => c.id !== col.id), { ...col, icon: chosenIcon }]);
       setExpandedGroups((prev) => ({ ...prev, [parentName]: true }));
       selectFolder(col.name);
@@ -1682,6 +1716,8 @@ export default function App() {
 
     const prevCols = collections;
     const prevAssets = assets;
+    const prevFolder = activeFolder;
+    const prevExpanded = expandedGroups;
     setCollections((prev) =>
       prev.map((c) => {
         if (c.id === col.id) return { ...c, id: clean, name: clean };
@@ -1703,6 +1739,7 @@ export default function App() {
       return next;
     });
     if (activeFolder === col.name) setActiveFolder(clean);
+    if (quickSaveFolder === col.name) updateQuickSaveFolder(clean);
 
     try {
       await vaultApi.renameCollection(col.id, clean);
@@ -1710,7 +1747,9 @@ export default function App() {
     } catch {
       setCollections(prevCols);
       setAssets(prevAssets);
-      if (activeFolder === clean) setActiveFolder(col.name);
+      setExpandedGroups(prevExpanded);
+      if (prevFolder === col.name) setActiveFolder(prevFolder);
+      if (quickSaveFolder === col.name) updateQuickSaveFolder(col.name);
       showToast('Failed to rename collection', 'x', { isError: true });
     }
   };
@@ -1720,8 +1759,10 @@ export default function App() {
     const prevCols = collections;
     const prevAssets = assets;
     const prevFolder = activeFolder;
+    const prevQuickSave = quickSaveFolder;
+    const remainingCols = collections.filter((c) => c.id !== col.id && c.parent !== col.name);
 
-    setCollections((prev) => prev.filter((c) => c.id !== col.id && c.parent !== col.name));
+    setCollections(remainingCols);
     setAssets((prev) =>
       prev.map((a) => {
         if (a.folder === col.name || childNames.has(a.folder) || a.collectionGroup === col.name) {
@@ -1733,6 +1774,9 @@ export default function App() {
     if (activeFolder === col.name || childNames.has(activeFolder)) {
       setActiveFolder('All Assets');
     }
+    if (quickSaveFolder === col.name || childNames.has(quickSaveFolder)) {
+      updateQuickSaveFolder(remainingCols[0]?.name || '');
+    }
 
     try {
       await vaultApi.deleteCollection(col.id);
@@ -1741,6 +1785,7 @@ export default function App() {
       setCollections(prevCols);
       setAssets(prevAssets);
       setActiveFolder(prevFolder);
+      updateQuickSaveFolder(prevQuickSave);
       showToast('Failed to delete collection', 'x', { isError: true });
     }
   };
@@ -1768,175 +1813,25 @@ export default function App() {
   const handleReorderCollection = useCallback(
     (sourceId: string, targetId: string) => {
       if (sourceId === targetId) return;
-      setCollections((prev) => {
-        const src = prev.find((c) => c.id === sourceId);
-        const tgt = prev.find((c) => c.id === targetId);
-        if (!src || !tgt || (src.parent || null) !== (tgt.parent || null)) return prev;
-        const next = [...prev];
-        const fromIdx = next.findIndex((c) => c.id === sourceId);
-        const toIdx = next.findIndex((c) => c.id === targetId);
-        const [moved] = next.splice(fromIdx, 1);
-        next.splice(toIdx, 0, moved);
-        const reordered = next.map((c, idx) => ({ ...c, sortOrder: idx + 1 }));
-        vaultApi.reorderCollections(reordered.map((c) => c.id)).catch(() => {
-          showToast('Failed to save collection order', 'x', { isError: true });
-        });
-        return reordered;
+      const src = collections.find((c) => c.id === sourceId);
+      const tgt = collections.find((c) => c.id === targetId);
+      if (!src || !tgt || (src.parent || null) !== (tgt.parent || null)) return;
+      const next = [...collections];
+      const fromIdx = next.findIndex((c) => c.id === sourceId);
+      const toIdx = next.findIndex((c) => c.id === targetId);
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      const reordered = next.map((c, idx) => ({ ...c, sortOrder: idx + 1 }));
+      setCollections(reordered);
+      vaultApi.reorderCollections(reordered.map((c) => c.id)).catch(() => {
+        showToast('Failed to save collection order', 'x', { isError: true });
       });
     },
-    [showToast]
+    [collections, showToast]
   );
 
   // Global macOS Keyboard Shortcuts + Gallery Arrow Navigation + ⌘Z Undo
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (confirmState) return;
-
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setLightboxOpen(false);
-        setVaultSheetOpen(false);
-        setProfileMenuOpen(false);
-        setAddMenuOpen(false);
-        setCmdkOpen((o) => !o);
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'o') {
-        e.preventDefault();
-        handleImportClick();
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'u') {
-        e.preventDefault();
-        setAddMenuOpen(false);
-        setCmdkOpen(false);
-        setVaultSheetOpen(false);
-        setAddUrlOpen(true);
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 's') {
-        e.preventDefault();
-        handleSyncNow();
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
-        e.preventDefault();
-        setSidebarCollapsed((c) => !c);
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'i') {
-        e.preventDefault();
-        setInspectorCollapsed((c) => !c);
-        return;
-      }
-
-      if (cmdkOpen || vaultSheetOpen || addUrlOpen) {
-        if (e.key === 'Escape' && vaultSheetOpen) {
-          e.preventDefault();
-          setVaultSheetOpen(false);
-        }
-        return;
-      }
-
-      const target = e.target as HTMLElement | null;
-      if (target && (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.isContentEditable)) return;
-
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'z' && !lightboxOpen) {
-        if (undoStackRef.current.length > 0) {
-          e.preventDefault();
-          triggerUndo();
-        }
-        return;
-      }
-
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a' && !lightboxOpen) {
-        e.preventDefault();
-        setSelectedIds(filteredAssets.map((a) => a.id));
-        if (filteredAssets[0]) {
-          setSelectedId(filteredAssets[0].id);
-          anchorIdRef.current = filteredAssets[0].id;
-        }
-        return;
-      }
-
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c' && !lightboxOpen) {
-        if (!window.getSelection()?.toString() && selectedAsset) {
-          e.preventDefault();
-          handleCopyFile(selectedAsset);
-          return;
-        }
-      }
-
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
-
-      if (e.key === ' ') {
-        if (target?.closest('button, [role="slider"], [role="option"]')) return;
-        if (lightboxOpen) return; // Handled by FluidLightbox for smooth coordinated exit
-        e.preventDefault();
-        if (selectedAsset) {
-          const cardEl = document.querySelector(`.asset-card[data-asset-id="${selectedAsset.id}"]`);
-          openLightboxFor(selectedAsset.id, cardEl ? cardEl.getBoundingClientRect() : null);
-        }
-        return;
-      }
-
-      if (e.key === 'Escape') {
-        if (lightboxOpen) return; // Handled by FluidLightbox for smooth coordinated exit
-        if (collectionMenu) {
-          setCollectionMenu(null);
-        } else if (profileMenuOpen || addMenuOpen) {
-          setProfileMenuOpen(false);
-          setAddMenuOpen(false);
-        } else if (selectedIds.length > 0 || selectMode) {
-          e.preventDefault();
-          setSelectedIds([]);
-          setSelectMode(false);
-          setBatchColTargetIds(null);
-          setCardColMenu(null);
-        } else if (colorFilterHex) {
-          setColorFilterHex(null);
-        } else if (activeTagFilter) {
-          setActiveTagFilter(null);
-        }
-        return;
-      }
-
-      if (e.key === 't' || e.key === 'T') {
-        toggleTheme();
-        return;
-      }
-
-      if (lightboxOpen) {
-        if (e.key === 'ArrowRight') {
-          e.preventDefault();
-          stepAsset(1);
-        } else if (e.key === 'ArrowLeft') {
-          e.preventDefault();
-          stepAsset(-1);
-        }
-        return;
-      }
-
-      // Main gallery keyboard navigation & guarded trash shortcut
-      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
-        if (target?.closest('[role="slider"]')) return;
-        e.preventDefault();
-        stepAsset(1, true, e.shiftKey);
-      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-        if (target?.closest('[role="slider"]')) return;
-        e.preventDefault();
-        stepAsset(-1, true, e.shiftKey);
-      } else if (e.key === 'Backspace' || e.key === 'Delete') {
-        // Guarded: only trash when items are explicitly visibly selected
-        if (selectedIds.length > 0 && activeFolder !== 'Trash') {
-          e.preventDefault();
-          handleTrashAssets(selectedIds, true);
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
+  const keyContextRef = useRef({
     confirmState,
     cmdkOpen,
     vaultSheetOpen,
@@ -1947,7 +1842,6 @@ export default function App() {
     profileMenuOpen,
     selectMode,
     colorFilterHex,
-    activeTagFilter,
     selectedIds,
     selectedAsset,
     filteredAssets,
@@ -1961,7 +1855,185 @@ export default function App() {
     stepAsset,
     openLightboxFor,
     applyParentDepth,
-  ]);
+  });
+  keyContextRef.current = {
+    confirmState,
+    cmdkOpen,
+    vaultSheetOpen,
+    addUrlOpen,
+    addMenuOpen,
+    lightboxOpen,
+    collectionMenu,
+    profileMenuOpen,
+    selectMode,
+    colorFilterHex,
+    selectedIds,
+    selectedAsset,
+    filteredAssets,
+    activeFolder,
+    handleImportClick,
+    handleSyncNow,
+    handleCopyFile,
+    handleTrashAssets,
+    triggerUndo,
+    toggleTheme,
+    stepAsset,
+    openLightboxFor,
+    applyParentDepth,
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const ctx = keyContextRef.current;
+      if (ctx.confirmState) return;
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setLightboxOpen(false);
+        setLightboxInfoOpen(false);
+        ctx.applyParentDepth(0);
+        setVaultSheetOpen(false);
+        setProfileMenuOpen(false);
+        setAddMenuOpen(false);
+        setCmdkOpen((o) => !o);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'o') {
+        e.preventDefault();
+        ctx.handleImportClick();
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'u') {
+        e.preventDefault();
+        setAddMenuOpen(false);
+        setCmdkOpen(false);
+        setVaultSheetOpen(false);
+        setAddUrlOpen(true);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        ctx.handleSyncNow();
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
+        e.preventDefault();
+        setSidebarCollapsed((c) => !c);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'i') {
+        e.preventDefault();
+        if (ctx.lightboxOpen) {
+          setLightboxInfoOpen((o) => !o);
+        } else if (ctx.selectedAsset) {
+          setSelectedId(ctx.selectedAsset.id);
+          setLightboxOpen(true);
+          setLightboxInfoOpen(true);
+        }
+        return;
+      }
+
+      if (ctx.cmdkOpen || ctx.vaultSheetOpen || ctx.addUrlOpen) {
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      if (target && (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.isContentEditable)) return;
+
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'z' && !ctx.lightboxOpen) {
+        if (undoStackRef.current.length > 0) {
+          e.preventDefault();
+          ctx.triggerUndo();
+        }
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a' && !ctx.lightboxOpen) {
+        e.preventDefault();
+        setSelectMode(true);
+        setSelectedIds(ctx.filteredAssets.map((a) => a.id));
+        if (ctx.filteredAssets[0]) {
+          setSelectedId(ctx.filteredAssets[0].id);
+          anchorIdRef.current = ctx.filteredAssets[0].id;
+        }
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c' && !ctx.lightboxOpen) {
+        if (!window.getSelection()?.toString() && ctx.selectedAsset) {
+          e.preventDefault();
+          ctx.handleCopyFile(ctx.selectedAsset);
+          return;
+        }
+      }
+
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === ' ') {
+        if (target?.closest('button, [role="slider"], [role="option"]')) return;
+        if (ctx.lightboxOpen) return; // Handled by FluidLightbox for smooth coordinated exit
+        e.preventDefault();
+        if (ctx.selectedAsset) {
+          ctx.openLightboxFor(ctx.selectedAsset.id);
+        }
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (ctx.lightboxOpen) return; // Handled by FluidLightbox for smooth coordinated exit
+        if (ctx.collectionMenu) {
+          setCollectionMenu(null);
+        } else if (ctx.profileMenuOpen || ctx.addMenuOpen) {
+          setProfileMenuOpen(false);
+          setAddMenuOpen(false);
+        } else if (ctx.selectedIds.length > 0 || ctx.selectMode) {
+          e.preventDefault();
+          setSelectedIds([]);
+          setSelectMode(false);
+          setBatchColTargetIds(null);
+          setCardColMenu(null);
+        } else if (ctx.colorFilterHex) {
+          setColorFilterHex(null);
+        }
+        return;
+      }
+
+      if (e.key === 't' || e.key === 'T') {
+        ctx.toggleTheme();
+        return;
+      }
+
+      if (ctx.lightboxOpen) {
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          ctx.stepAsset(1);
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          ctx.stepAsset(-1);
+        }
+        return;
+      }
+
+      // Main gallery keyboard navigation & guarded trash shortcut
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+        if (target?.closest('[role="slider"]')) return;
+        e.preventDefault();
+        ctx.stepAsset(1, true, e.shiftKey);
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+        if (target?.closest('[role="slider"]')) return;
+        e.preventDefault();
+        ctx.stepAsset(-1, true, e.shiftKey);
+      } else if (e.key === 'Backspace' || e.key === 'Delete') {
+        // Guarded: only trash when items are explicitly visibly selected
+        if (ctx.selectedIds.length > 0 && ctx.activeFolder !== 'Trash') {
+          e.preventDefault();
+          ctx.handleTrashAssets(ctx.selectedIds, true);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   // Balanced masonry column bucketing using true image aspect ratios
   const masonryColumns = useMemo(() => {
@@ -1978,32 +2050,84 @@ export default function App() {
     return cols;
   }, [filteredAssets, columns]);
 
+  const folderCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    let allCount = 0;
+    let uncategorizedCount = 0;
+    let trashCount = 0;
+    let weekCount = 0;
+    let bookmarkCount = 0;
+
+    for (const a of assets) {
+      if (a.trashed) {
+        trashCount += 1;
+        continue;
+      }
+      allCount += 1;
+      if (!a.folder) uncategorizedCount += 1;
+      if (a.bookmarked) bookmarkCount += 1;
+      if (isWithinLastDays(a.imported, 7)) weekCount += 1;
+
+      if (
+        a.folder === 'Design Files' ||
+        a.collectionGroup === 'Design Files' ||
+        a.assetType === 'SVG' ||
+        a.assetType === 'MP4' ||
+        a.assetType === 'FIG'
+      ) {
+        counts['Design Files'] = (counts['Design Files'] || 0) + 1;
+      }
+      if (
+        a.assetType === 'FIG' ||
+        a.assetType === 'PAPER' ||
+        a.folder === 'Figma & Paper' ||
+        a.folder === 'Design Files'
+      ) {
+        counts['Figma & Paper'] = (counts['Figma & Paper'] || 0) + 1;
+      }
+      if (a.assetType === 'SVG' || a.folder === 'Vector SVGs') {
+        counts['Vector SVGs'] = (counts['Vector SVGs'] || 0) + 1;
+      }
+      if (a.assetType === 'MP4' || a.assetType === 'MOV' || !!a.duration || a.folder === 'Motion Clips') {
+        counts['Motion Clips'] = (counts['Motion Clips'] || 0) + 1;
+      }
+
+      const folder = a.folder;
+      const group = a.collectionGroup;
+      if (
+        folder &&
+        folder !== 'Design Files' &&
+        folder !== 'Figma & Paper' &&
+        folder !== 'Vector SVGs' &&
+        folder !== 'Motion Clips'
+      ) {
+        counts[folder] = (counts[folder] || 0) + 1;
+      }
+      if (
+        group &&
+        group !== folder &&
+        group !== 'Design Files' &&
+        group !== 'Figma & Paper' &&
+        group !== 'Vector SVGs' &&
+        group !== 'Motion Clips'
+      ) {
+        counts[group] = (counts[group] || 0) + 1;
+      }
+    }
+
+    return { counts, allCount, uncategorizedCount, trashCount, weekCount, bookmarkCount };
+  }, [assets]);
+
   const folderCount = useCallback(
     (id: string) => {
-      const live = assets.filter((a) => !a.trashed);
-      if (id === 'All Assets') return live.length;
-      if (id === 'Trash') return assets.filter((a) => a.trashed).length;
-      if (id === 'Uncategorized') return live.filter((a) => !a.folder || a.tags.length === 0).length;
-      if (id === 'All Tags') return new Set(live.flatMap((a) => a.tags)).size;
-      if (id === 'Bookmarks') return live.filter((a) => a.bookmarked).length;
-      if (id === 'Added This Week') return live.filter((a) => isWithinLastDays(a.imported, 7)).length;
-      if (id === 'Design Files')
-        return live.filter(
-          (a) =>
-            a.folder === 'Design Files' ||
-            a.collectionGroup === 'Design Files' ||
-            a.assetType === 'SVG' ||
-            a.assetType === 'MP4' ||
-            a.assetType === 'FIG'
-        ).length;
-      if (id === 'Figma & Paper')
-        return live.filter((a) => a.assetType === 'FIG' || a.assetType === 'PAPER' || a.folder === 'Figma & Paper' || a.folder === 'Design Files').length;
-      if (id === 'Vector SVGs') return live.filter((a) => a.assetType === 'SVG' || a.folder === 'Vector SVGs').length;
-      if (id === 'Motion Clips')
-        return live.filter((a) => a.assetType === 'MP4' || a.assetType === 'MOV' || !!a.duration || a.folder === 'Motion Clips').length;
-      return live.filter((a) => a.folder === id || a.collectionGroup === id).length;
+      if (id === 'All Assets') return folderCounts.allCount;
+      if (id === 'Trash') return folderCounts.trashCount;
+      if (id === 'Uncategorized') return folderCounts.uncategorizedCount;
+      if (id === 'Bookmarks') return folderCounts.bookmarkCount;
+      if (id === 'Added This Week') return folderCounts.weekCount;
+      return folderCounts.counts[id] || 0;
     },
-    [assets]
+    [folderCounts]
   );
 
   const rootCollections = useMemo(
@@ -2014,26 +2138,19 @@ export default function App() {
   const toggleGroup = useCallback(
     (groupName: string) => {
       hideSidebarHoverFollow();
-      setExpandedGroups((prev) => {
-        const nextOpen = !prev[groupName];
-        if (!nextOpen) {
-          const childNames = collections.filter((c) => c.parent === groupName).map((c) => c.name);
-          if (childNames.includes(activeFolder)) {
-            setActiveFolder(groupName);
-          }
+      const nextOpen = !expandedGroups[groupName];
+      setExpandedGroups((prev) => ({ ...prev, [groupName]: nextOpen }));
+      if (!nextOpen) {
+        const childNames = collections.filter((c) => c.parent === groupName).map((c) => c.name);
+        if (childNames.includes(activeFolder)) {
+          setActiveFolder(groupName);
         }
-        return { ...prev, [groupName]: nextOpen };
-      });
+      }
     },
-    [collections, activeFolder, hideSidebarHoverFollow]
+    [collections, activeFolder, expandedGroups, hideSidebarHoverFollow]
   );
 
-  const activeHex =
-    selectedAsset && selectedAsset.colors.includes(activeSwatchHex)
-      ? activeSwatchHex
-      : selectedAsset?.colors[0] || '#6DB8DF';
-
-  const handleAssetDropOnTarget = (e: React.DragEvent, targetId: string) => {
+  const handleAssetDropOnTarget = (e: React.DragEvent, targetId: string, targetCollectionId?: string) => {
     e.preventDefault();
     setDropTargetId(null);
     const rawAssets = e.dataTransfer.getData(ASSET_DRAG_MIME);
@@ -2054,7 +2171,7 @@ export default function App() {
     }
     const draggedCol = e.dataTransfer.getData(COLLECTION_DRAG_MIME) || draggedCollectionId;
     if (draggedCol && targetId !== 'Trash' && targetId !== 'Uncategorized') {
-      handleReorderCollection(draggedCol, targetId);
+      handleReorderCollection(draggedCol, targetCollectionId || targetId);
       setDraggedCollectionId(null);
       return;
     }
@@ -2093,10 +2210,10 @@ export default function App() {
     setCollectionMenu({ col, x, y, rowRect });
   };
 
-  const trashedTotal = useMemo(() => assets.filter((a) => a.trashed).length, [assets]);
+  const trashedTotal = folderCounts.trashCount;
 
   return (
-    <div className="kestrel-app">
+    <div className={`kestrel-app ${inTauri ? 'is-tauri' : ''} ${isFullscreen ? 'is-fullscreen' : ''}`}>
       <div className="kestrel-window" ref={windowRef}>
         {/* LEFT TRANSLUCENT SIDEBAR */}
         <aside className={`sidebar ${sidebarCollapsed ? 'is-collapsed' : ''}`} aria-label="Vault navigation" aria-hidden={sidebarCollapsed}>
@@ -2240,7 +2357,7 @@ export default function App() {
                         onDragLeave={() => {
                           if (dropTargetId === col.id) setDropTargetId(null);
                         }}
-                        onDrop={(e) => handleAssetDropOnTarget(e, col.name)}
+                        onDrop={(e) => handleAssetDropOnTarget(e, col.name, col.id)}
                       >
                         {isRenaming ? (
                           <div className="nav-row-main">
@@ -2254,10 +2371,7 @@ export default function App() {
                               className="nav-icon-picker-btn"
                               title="Change collection icon"
                               aria-label={`Change icon for ${col.name}`}
-                              onMouseDown={(e) => {
-                                e.preventDefault();
-                                iconPickerOpenRef.current = true;
-                              }}
+                              onMouseDown={handleIconPickerBtnMouseDown}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 const rowEl = e.currentTarget.closest('.nav-row') || e.currentTarget;
@@ -2349,10 +2463,7 @@ export default function App() {
                                           className="nav-icon-picker-btn"
                                           title="Change collection icon"
                                           aria-label={`Change icon for ${child.name}`}
-                                          onMouseDown={(e) => {
-                                            e.preventDefault();
-                                            iconPickerOpenRef.current = true;
-                                          }}
+                                          onMouseDown={handleIconPickerBtnMouseDown}
                                           onClick={(e) => {
                                             e.stopPropagation();
                                             const rowEl = e.currentTarget.closest('.nav-row') || e.currentTarget;
@@ -2411,7 +2522,9 @@ export default function App() {
                                       onDragOver={(e) => {
                                         if (
                                           e.dataTransfer.types.includes(ASSET_DRAG_MIME) ||
-                                          e.dataTransfer.types.includes(COLLECTION_DRAG_MIME)
+                                          e.dataTransfer.types.includes(COLLECTION_DRAG_MIME) ||
+                                          e.dataTransfer.types.includes('Files') ||
+                                          e.dataTransfer.types.includes('text/uri-list')
                                         ) {
                                           e.preventDefault();
                                           setDropTargetId(child.id);
@@ -2420,7 +2533,7 @@ export default function App() {
                                       onDragLeave={() => {
                                         if (dropTargetId === child.id) setDropTargetId(null);
                                       }}
-                                      onDrop={(e) => handleAssetDropOnTarget(e, child.name)}
+                                      onDrop={(e) => handleAssetDropOnTarget(e, child.name, child.id)}
                                     >
                                       <PhIcon name={child.icon} size={17} />
                                       <span className="nav-label">{child.name}</span>
@@ -2435,10 +2548,7 @@ export default function App() {
                                       className="nav-icon-picker-btn"
                                       title="Choose Lucide icon"
                                       aria-label={`Choose icon for new sub-collection under ${col.name}`}
-                                      onMouseDown={(e) => {
-                                        e.preventDefault();
-                                        iconPickerOpenRef.current = true;
-                                      }}
+                                      onMouseDown={handleIconPickerBtnMouseDown}
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         const rowEl = e.currentTarget.closest('.nav-row') || e.currentTarget;
@@ -2493,10 +2603,7 @@ export default function App() {
                       className="nav-icon-picker-btn"
                       title="Choose Lucide icon"
                       aria-label="Choose icon for new collection"
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        iconPickerOpenRef.current = true;
-                      }}
+                      onMouseDown={handleIconPickerBtnMouseDown}
                       onClick={(e) => {
                         e.stopPropagation();
                         const rowEl = e.currentTarget.closest('.nav-row') || e.currentTarget;
@@ -2541,20 +2648,6 @@ export default function App() {
           <div className={`sidebar-fade-top ${sidebarScrollFade.top ? 'is-visible' : ''}`} aria-hidden="true" />
           <div className={`sidebar-fade-bottom ${sidebarScrollFade.bottom ? 'is-visible' : ''}`} aria-hidden="true" />
           </div>
-
-          <div className="sidebar-footer">
-            <button
-              className="sync-status pressable"
-              onClick={() => setVaultSheetOpen(true)}
-              aria-label="Vault sync settings"
-            >
-              <span className="sync-left">
-                <PhIcon name="cloud-check" size={16} />
-                <span>{sync.isGoogleDrive ? 'Google Drive' : profile.workspaceName}</span>
-              </span>
-              <span className="sync-time">Synced {sync.lastSyncedLabel.replace(/\s*ago$/i, '')}</span>
-            </button>
-          </div>
           </div>
         </aside>
 
@@ -2586,7 +2679,7 @@ export default function App() {
             }
           }}
           onDragLeave={(e) => {
-            if (e.currentTarget === e.target) setDragOver(false);
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false);
           }}
           onDrop={(e) => {
             if (
@@ -2622,7 +2715,10 @@ export default function App() {
             aria-hidden={!cmdkOpen}
           />
 
-          <header className={`floating-toolbar ${cmdkOpen ? 'is-search-open' : ''}`} data-tauri-drag-region>
+          <header
+            className={`floating-toolbar ${cmdkOpen ? 'is-search-open' : ''} ${sidebarCollapsed ? 'is-sidebar-collapsed' : ''}`}
+            data-tauri-drag-region
+          >
             <div className="toolbar-left">
               {sidebarCollapsed && (
                 <div className="glass-capsule sidebar-reopen-capsule">
@@ -2681,9 +2777,9 @@ export default function App() {
                 setCmdkOpen(nextOpen);
               }}
               onQueryChange={setSearchQuery}
-              onLaunchAsset={(id, rect) => {
+              onLaunchAsset={(id) => {
                 setCmdkOpen(false);
-                openLightboxFor(id, rect);
+                openLightboxFor(id);
               }}
               onFilterColor={(hex) => {
                 handleFilterByColor(hex);
@@ -2697,7 +2793,6 @@ export default function App() {
               <ProfileMenu
                 open={profileMenuOpen}
                 addMenuOpen={addMenuOpen}
-                sync={sync}
                 profile={profile}
                 totalAssets={folderCount('All Assets')}
                 themeMode={themeMode}
@@ -2705,7 +2800,6 @@ export default function App() {
                 gridGap={gridGap}
                 cardRadius={cardRadius}
                 selectMode={selectMode || selectedIds.length > 0}
-                colorFilterHex={colorFilterHex}
                 onOpenChange={setProfileMenuOpen}
                 onAddMenuOpenChange={setAddMenuOpen}
                 onSelectAllAssets={() => selectFolder('All Assets')}
@@ -2729,8 +2823,6 @@ export default function App() {
                 onSetColumns={changeColumnsWithFlip}
                 onSetGridGap={handleSetGridGap}
                 onSetCardRadius={handleSetCardRadius}
-                onFilterColor={handleFilterByColor}
-                onSyncNow={handleSyncNow}
               />
             </div>
           </header>
@@ -2752,19 +2844,16 @@ export default function App() {
                     ? 'Trash is empty'
                     : colorFilterHex
                       ? `No assets matching ${colorFilterHex}`
-                      : activeTagFilter
-                        ? `No assets tagged #${activeTagFilter}`
-                        : `No assets in ${activeFolder}`}
+                      : `No assets in ${activeFolder}`}
                 </div>
                 <div style={{ display: 'flex', gap: 8 }}>
-                  {(searchQuery || colorFilterHex || activeTagFilter) && (
+                  {(searchQuery || colorFilterHex) && (
                     <button
                       className="cta-btn cta-secondary pressable"
                       style={{ flex: 'none', padding: '0 14px', height: 30 }}
                       onClick={() => {
                         setSearchQuery('');
                         setColorFilterHex(null);
-                        setActiveTagFilter(null);
                       }}
                     >
                       Reset filters
@@ -2783,8 +2872,10 @@ export default function App() {
                   <div className="masonry-col" key={ci}>
                     {col.map((asset) => {
                       const isDesignOnly = ['FIG', 'SKETCH', 'PAPER', 'PDF'].includes(asset.assetType);
+                      const assetSrc = isDesignOnly ? '' : resolveAssetSrc(asset);
+                      const isVideoCard = !isDesignOnly && isVideoType(asset.assetType, assetSrc);
                       const inSelectMode = selectMode || selectedIds.length > 0;
-                      const isBatchSelected = selectedIds.includes(asset.id);
+                      const isBatchSelected = selectedIdSet.has(asset.id);
                       const isCardMenuOpen = cardMenu?.asset.id === asset.id || cardColMenu?.asset.id === asset.id;
                       const displayCollection = asset.folder || quickSaveFolder || 'Collection';
                       const isSavedToTarget = Boolean(asset.folder) && asset.folder === displayCollection;
@@ -2795,9 +2886,17 @@ export default function App() {
                           data-asset-id={asset.id}
                           style={{ aspectRatio: getAssetAspectRatio(asset) }}
                           draggable
+                          onMouseEnter={
+                            isVideoCard ? () => setHoveredVideoCardId(asset.id) : undefined
+                          }
+                          onMouseLeave={
+                            isVideoCard
+                              ? () => setHoveredVideoCardId((cur) => (cur === asset.id ? null : cur))
+                              : undefined
+                          }
                           onDragStart={(e) => {
                             const idsToDrag =
-                              selectedIds.length > 0 && selectedIds.includes(asset.id)
+                              selectedIds.length > 0 && selectedIdSet.has(asset.id)
                                 ? selectedIds
                                 : [asset.id];
                             e.dataTransfer.setData(ASSET_DRAG_MIME, JSON.stringify(idsToDrag));
@@ -2819,13 +2918,14 @@ export default function App() {
                               </div>
                             ) : (
                               <AssetMedia
-                                src={resolveAssetSrc(asset)}
-                                poster={asset.posterUrl}
+                                src={assetSrc}
+                                poster={resolveAssetPoster(asset)}
                                 alt={asset.title}
                                 filename={asset.filename}
                                 assetType={asset.assetType}
                                 mode="card"
                                 loading="eager"
+                                hovered={isVideoCard ? hoveredVideoCardId === asset.id : undefined}
                                 onDimensionsDetected={(w, h, dur) => handleDimensionsDetected(asset.id, w, h, dur)}
                               />
                             )}
@@ -2953,7 +3053,7 @@ export default function App() {
 
           {(selectMode || selectedIds.length > 0) && (() => {
             const selectedAssetsList = selectedIds
-              .map((id) => assets.find((a) => a.id === id))
+              .map((id) => assetById.get(id))
               .filter((a): a is Asset => Boolean(a));
             const previewThumbs = selectedAssetsList.slice(-3);
             const allSelected =
@@ -2983,7 +3083,7 @@ export default function App() {
                         >
                           <AssetMedia
                             src={resolveAssetSrc(item)}
-                            poster={item.posterUrl}
+                            poster={resolveAssetPoster(item)}
                             alt=""
                             assetType={item.assetType}
                             mode="thumb"
@@ -3036,6 +3136,7 @@ export default function App() {
                         asset: { ...lead, folder: '' },
                         anchorRect: e.currentTarget.getBoundingClientRect(),
                         triggerEl: e.currentTarget,
+                        isBatch: true,
                       });
                     }}
                     aria-haspopup="dialog"
@@ -3078,8 +3179,8 @@ export default function App() {
                         disabled={!hasSelection}
                         onClick={() => {
                           if (!hasSelection) return;
-                          if (inTauri && selectedAssetsList[0]) {
-                            handleRevealFinder(selectedAssetsList[0]);
+                          if (inTauri) {
+                            handleRevealMultipleInFinder(selectedAssetsList);
                           } else {
                             selectedAssetsList.forEach((item, idx) => {
                               window.setTimeout(() => triggerAssetDownload(item), idx * 140);
@@ -3141,189 +3242,6 @@ export default function App() {
             </div>
           )}
         </main>
-
-        {/* RIGHT TRANSLUCENT GROUPED INSPECTOR (COLLAPSED BY DEFAULT, ⌘I TO TOGGLE) */}
-        <aside className={`inspector ${inspectorCollapsed ? 'is-collapsed' : ''}`} aria-label="Asset inspector" aria-hidden={inspectorCollapsed}>
-          {selectedAsset && (
-            <>
-              <div className="inspector-scroll">
-                <div className="inspector-header">
-                  <span className="overline">Inspector</span>
-                  <div className="inspector-header-actions">
-                    <button
-                      className="icon-btn-sm pressable"
-                      onClick={() => {
-                        const cardEl = document.querySelector(`.asset-card[data-asset-id="${selectedAsset.id}"]`);
-                        openLightboxFor(selectedAsset.id, cardEl ? cardEl.getBoundingClientRect() : null);
-                      }}
-                      title="Open in Fluid Lightbox (Space)"
-                      aria-label="Open in Fluid Lightbox"
-                    >
-                      <PhIcon name="corners-out" size={14} />
-                    </button>
-                    <button
-                      className="icon-btn-sm pressable"
-                      onClick={() => setInspectorCollapsed(true)}
-                      title="Collapse Inspector (⌘I)"
-                      aria-label="Collapse Inspector"
-                    >
-                      <PhIcon name="x" size={13} />
-                    </button>
-                  </div>
-                </div>
-
-                <div className="inset-group">
-                  <div className="palette-row">
-                    <div className="swatch-dots">
-                      {selectedAsset.colors.map((hex) => (
-                        <button
-                          key={hex}
-                          className={`swatch-dot pressable ${hex === activeHex ? 'is-active' : ''}`}
-                          style={{ background: hex }}
-                          onClick={() => {
-                            setActiveSwatchHex(hex);
-                            handleCopyHex(hex);
-                          }}
-                          title={`Copy ${hex}`}
-                          aria-label={`Copy color ${hex}`}
-                        />
-                      ))}
-                    </div>
-                    <button
-                      className="hex-copy-pill pressable"
-                      onClick={() => handleCopyHex(activeHex)}
-                      title={`Copy ${activeHex}`}
-                      aria-label={`Copy hex ${activeHex}`}
-                    >
-                      <span>{activeHex}</span>
-                      <PhIcon name="copy" size={10} />
-                    </button>
-                  </div>
-                </div>
-
-                <div className="inset-group">
-                  <input
-                    type="text"
-                    className="inspector-title-input"
-                    value={selectedAsset.title}
-                    onChange={(e) => handleUpdateAsset(selectedAsset.id, { title: e.target.value })}
-                    aria-label="Asset title"
-                  />
-                  <textarea
-                    ref={notesRef}
-                    className="inspector-notes-input"
-                    value={selectedAsset.notes}
-                    rows={2}
-                    placeholder="Add notes..."
-                    onChange={(e) => handleUpdateAsset(selectedAsset.id, { notes: e.target.value })}
-                    aria-label="Asset notes"
-                  />
-                </div>
-
-                <div className="inset-group">
-                  <div className="spec-row">
-                    <span className="overline">Collection</span>
-                    <CollectionPicker
-                      value={selectedAsset.folder || ''}
-                      collections={collections}
-                      onChange={(folder) => handleMoveAssets([selectedAsset.id], folder)}
-                      ariaLabel="Move asset to collection"
-                    />
-                  </div>
-                </div>
-
-                <div className="inset-group">
-                  <div className="spec-row">
-                    <span className="spec-key">Bookmark</span>
-                    <button
-                      type="button"
-                      className={`bookmark-toggle-pill pressable ${selectedAsset.bookmarked ? 'is-bookmarked' : ''}`}
-                      onClick={() => {
-                        const next = !selectedAsset.bookmarked;
-                        handleUpdateAsset(selectedAsset.id, { bookmarked: next });
-                        showToast(
-                          next ? 'Saved to Bookmarks' : 'Removed from Bookmarks',
-                          next ? 'heart-fill' : 'heart'
-                        );
-                      }}
-                      aria-pressed={selectedAsset.bookmarked}
-                      aria-label={selectedAsset.bookmarked ? 'Remove from Bookmarks' : 'Save to Bookmarks'}
-                    >
-                      <CosmosHeart liked={selectedAsset.bookmarked} size={14} />
-                      <span>{selectedAsset.bookmarked ? 'Saved' : 'Save'}</span>
-                    </button>
-                  </div>
-                  <div className="spec-row">
-                    <span className="spec-key">Dimensions</span>
-                    <span className="spec-val">{selectedAsset.dimensions}</span>
-                  </div>
-                  <div className="spec-row">
-                    <span className="spec-key">File Size</span>
-                    <span className="spec-val">{selectedAsset.size} · {selectedAsset.assetType}</span>
-                  </div>
-                  <div className="spec-row">
-                    <span className="spec-key">Imported</span>
-                    <span className="spec-val">{selectedAsset.imported}</span>
-                  </div>
-                  <div className="spec-row">
-                    <span className="spec-key">Storage</span>
-                    <span className="spec-val spec-val-strong">
-                      <PhIcon name="cloud-check" size={12} />
-                      <span>{sync.isGoogleDrive ? 'Google Drive' : 'Local Vault'}</span>
-                    </span>
-                  </div>
-                  {/^https?:\/\//i.test(selectedAsset.url) && (
-                    <div className="spec-row">
-                      <span className="spec-key">Source</span>
-                      <a
-                        href={selectedAsset.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="source-link-val"
-                        title={selectedAsset.url}
-                      >
-                        <span>{selectedAsset.url.replace(/^https?:\/\/(www\.)?/, '').split('/')[0]}</span>
-                        <PhIcon name="arrow-up-right" size={10} />
-                      </a>
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              <div className="inspector-footer">
-                {selectedAsset.trashed ? (
-                  <>
-                    <button
-                      className="cta-btn cta-danger-subtle pressable"
-                      onClick={() => requestDeletePermanently([selectedAsset.id])}
-                    >
-                      <PhIcon name="trash" size={13} />
-                      <span>Delete Permanently</span>
-                    </button>
-                    <button
-                      className="cta-btn cta-primary pressable"
-                      onClick={() => handleTrashAssets([selectedAsset.id], false)}
-                    >
-                      <PhIcon name="arrow-counter-clockwise" size={13} />
-                      <span>Restore</span>
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <button className="cta-btn cta-secondary pressable" onClick={() => handleCopyFile(selectedAsset)}>
-                      <PhIcon name="copy" size={13} />
-                      <span>Copy File</span>
-                    </button>
-                    <button className="cta-btn cta-primary pressable" onClick={() => handleOpenAsset(selectedAsset)}>
-                      <PhIcon name="arrow-square-out" size={13} />
-                      <span>Open</span>
-                    </button>
-                  </>
-                )}
-              </div>
-            </>
-          )}
-        </aside>
       </div>
 
       {/* CARD COLLECTION PICKER POPOVER (COSMOS-STYLE SAVE TO COLLECTION) */}
@@ -3332,7 +3250,7 @@ export default function App() {
         collections={collections}
         assets={assets}
         onSelectCollection={(asset, folder) => {
-          if (folder) setQuickSaveFolder(folder);
+          if (folder) updateQuickSaveFolder(folder);
           const targetIds = batchColTargetIds && batchColTargetIds.length > 0 ? batchColTargetIds : [asset.id];
           handleMoveAssets(targetIds, folder);
           if (batchColTargetIds) {
@@ -3344,12 +3262,12 @@ export default function App() {
         onCreateCollectionAndAssign={async (asset, name) => {
           try {
             const existing = collections.find((c) => c.name.toLowerCase() === name.toLowerCase());
-            const targetName = existing ? existing.name : (await vaultApi.createCollection(name, null, 'folder')).name;
+            const created = existing ?? (await vaultApi.createCollection(name, null, 'folder'));
+            const targetName = created.name;
             if (!existing) {
-              const created = { id: targetName, name: targetName, parent: null, icon: 'folder', sortOrder: collections.length + 1 };
               setCollections((prev) => [...prev.filter((c) => c.id !== created.id), created]);
             }
-            setQuickSaveFolder(targetName);
+            updateQuickSaveFolder(targetName);
             const targetIds = batchColTargetIds && batchColTargetIds.length > 0 ? batchColTargetIds : [asset.id];
             await handleMoveAssets(targetIds, targetName);
             if (batchColTargetIds) {
@@ -3382,12 +3300,8 @@ export default function App() {
         }}
         onInspect={(asset) => {
           setSelectedId(asset.id);
-          if (asset.colors[0]) setActiveSwatchHex(asset.colors[0]);
-          if (lightboxOpen) {
-            setLightboxInfoOpen(true);
-          } else {
-            setInspectorCollapsed(false);
-          }
+          setLightboxOpen(true);
+          setLightboxInfoOpen(true);
         }}
         onMoveToTrash={(asset) => handleTrashAssets([asset.id], true)}
         onRestore={(asset) => handleTrashAssets([asset.id], false)}
@@ -3463,10 +3377,8 @@ export default function App() {
       {lightboxOpen && selectedAsset && (
         <FluidLightbox
           asset={selectedAsset}
-          assets={filteredAssets}
           allAssets={assets}
           quickSaveFolder={quickSaveFolder}
-          isGoogleDrive={sync.isGoogleDrive}
           infoOpen={lightboxInfoOpen}
           isCollectionMenuOpen={cardColMenu?.asset.id === selectedAsset.id}
           isActionMenuOpen={cardMenu?.asset.id === selectedAsset.id}
@@ -3474,14 +3386,11 @@ export default function App() {
           onClose={() => {
             setLightboxOpen(false);
             setLightboxInfoOpen(false);
-            setLightboxSourceRect(null);
             setCardColMenu(null);
             setCardMenu(null);
           }}
           onSelectAsset={(id) => {
             setSelectedId(id);
-            const hit = assets.find((a) => a.id === id);
-            if (hit?.colors[0]) setActiveSwatchHex(hit.colors[0]);
           }}
           onStep={(delta) => stepAsset(delta)}
           onToggleBookmark={() => {
@@ -3549,9 +3458,8 @@ export default function App() {
       {/* CAPTURE FROM URL MODAL (⇧⌘U) */}
       {addUrlOpen && (
         <AddUrlModal
-          collections={collections}
           defaultFolder={isNonCollectionView(activeFolder) ? '' : activeFolder}
-          onCapture={(urls, folder, tags) => handleCaptureUrls(urls, folder, tags)}
+          onCapture={(urls, folder) => handleCaptureUrls(urls, folder)}
           onClose={() => setAddUrlOpen(false)}
         />
       )}
@@ -3570,7 +3478,7 @@ export default function App() {
         }}
       />
 
-      {/* GOOGLE DRIVE / VAULT CONFIGURATION SHEET */}
+      {/* LOCAL VAULT CONFIGURATION SHEET */}
       {vaultSheetOpen && (
         <VaultSheet
           sync={sync}
@@ -3581,28 +3489,17 @@ export default function App() {
             handleSyncNow();
             setVaultSheetOpen(false);
           }}
-          onConnectDetectedDrive={async (path) => {
-            try {
-              const st = await vaultApi.switchVaultFolder(path);
-              if (st) {
-                setAssets(st.assets);
-                setCollections(st.collections);
-                setSync(st.sync);
-                showToast('Connected to Google Drive Vault', 'cloud-check');
-              } else {
-                setSync((s) => ({ ...s, vaultPath: path, isGoogleDrive: true }));
-                showToast('Vault path set to Google Drive', 'cloud-check');
-              }
-              setVaultSheetOpen(false);
-            } catch {
-              showToast('Could not switch to Google Drive folder', 'x', { isError: true });
-            }
-          }}
           onChooseCustomFolder={handleChooseVaultFolder}
+          onCopyText={(text, label) => {
+            vaultApi.copyText(text).then(
+              () => showToast(`Copied ${label}`, 'copy'),
+              () => showToast(`Could not copy ${label}`, 'x', { isError: true })
+            );
+          }}
         />
       )}
 
-      {/* TOAST (TOP-CENTER CLEAR OF INSPECTOR CONTROLS + UNDO SUPPORT) */}
+      {/* TOAST (TOP-CENTER + UNDO SUPPORT) */}
       {toast && (
         <div
           className="toast-root"
@@ -3624,6 +3521,7 @@ export default function App() {
                 className="toast-undo-btn pressable"
                 onClick={() => {
                   const fn = toast.undo;
+                  toastHoveredRef.current = false;
                   setToast(null);
                   fn?.();
                 }}

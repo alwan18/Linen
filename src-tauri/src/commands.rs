@@ -1,8 +1,8 @@
-use crate::db::{save_active_vault_dir, VaultDb};
-use crate::ingest::{curl_download_bytes, resolve_media_url};
-use crate::models::{Asset, AssetUpdatePayload, Collection, SyncInfo, VaultState};
+use crate::db::{save_active_vault_dir, ImportBytesRequest, VaultDb};
+use crate::ingest::{curl_download_bytes, is_safe_public_http_url, resolve_media_url};
+use crate::models::{Asset, AssetUpdatePayload, Collection, McpConfigInfo, SyncInfo, VaultState};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use tauri::State;
@@ -80,18 +80,26 @@ pub async fn import_from_url(
     tags: Option<Vec<String>>,
     state: State<'_, AppState>,
 ) -> Result<IngestResult, String> {
-    // Perform network resolution & download off the DB lock
-    let resolved = resolve_media_url(&url)?;
-    let max_bytes = if resolved.kind == "video" {
-        80 * 1024 * 1024
-    } else {
-        30 * 1024 * 1024
-    };
-    let bytes = curl_download_bytes(&resolved.media_url, Some(&resolved.source_url), max_bytes)?;
-    let poster_bytes = match &resolved.poster_url {
-        Some(p_url) => curl_download_bytes(p_url, Some(&resolved.source_url), 8 * 1024 * 1024).ok(),
-        None => None,
-    };
+    // Perform blocking network resolution & download off the Tokio worker and DB lock
+    let url_for_task = url.clone();
+    let (resolved, bytes, poster_bytes) = tauri::async_runtime::spawn_blocking(move || {
+        let resolved = resolve_media_url(&url_for_task)?;
+        let max_bytes = if resolved.kind == "video" {
+            80 * 1024 * 1024
+        } else {
+            30 * 1024 * 1024
+        };
+        let bytes = curl_download_bytes(&resolved.media_url, Some(&resolved.source_url), max_bytes)?;
+        let poster_bytes = match &resolved.poster_url {
+            Some(p_url) if is_safe_public_http_url(p_url) => {
+                curl_download_bytes(p_url, Some(&resolved.source_url), 8 * 1024 * 1024).ok()
+            }
+            _ => None,
+        };
+        Ok::<_, String>((resolved, bytes, poster_bytes))
+    })
+    .await
+    .map_err(|e| format!("Import task failed: {e}"))??;
 
     let slug: String = resolved
         .title
@@ -113,17 +121,20 @@ pub async fn import_from_url(
 
     let target_folder = folder.unwrap_or_default();
     let mut db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
-    let (asset, duplicate) = db.import_bytes(
-        &bytes,
-        &filename,
-        &resolved.ext,
-        Some(&resolved.title),
-        Some(&resolved.notes),
-        Some(&resolved.source_url),
-        poster_bytes.as_deref(),
-        &target_folder,
-        &all_tags,
-    )?;
+    let (asset, duplicate) = db.import_bytes(ImportBytesRequest {
+        bytes: &bytes,
+        orig_name: &filename,
+        ext_upper: &resolved.ext,
+        custom_title: Some(&resolved.title),
+        custom_notes: Some(&resolved.notes),
+        source_url: Some(&resolved.source_url),
+        poster_bytes: poster_bytes.as_deref(),
+        folder: &target_folder,
+        extra_tags: &all_tags,
+        width_hint: resolved.width,
+        height_hint: resolved.height,
+        duration_hint: resolved.duration.as_deref(),
+    })?;
     if !duplicate {
         db.write_sync_manifest().ok();
     }
@@ -132,6 +143,28 @@ pub async fn import_from_url(
         duplicate,
         source_site: resolved.source_site,
     })
+}
+
+fn title_from_clipboard_filename(filename: &str) -> String {
+    let trimmed = filename.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("image.png")
+        || trimmed.eq_ignore_ascii_case("clipboard-capture.png")
+        || trimmed.to_ascii_lowercase().starts_with("clipboard-capture.")
+    {
+        return "Clipboard capture".into();
+    }
+    let stem = Path::new(trimmed)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .replace(['-', '_'], " ");
+    let normalized = stem.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        "Clipboard capture".into()
+    } else {
+        normalized
+    }
 }
 
 #[tauri::command]
@@ -145,7 +178,13 @@ pub fn import_clipboard_image(
     if bytes.is_empty() {
         return Err("Clipboard image is empty".into());
     }
-    let name = filename.unwrap_or_else(|| "clipboard-capture.png".into());
+    let provided_name = filename.unwrap_or_default();
+    let title = title_from_clipboard_filename(&provided_name);
+    let name = if provided_name.trim().is_empty() {
+        "clipboard-capture.png".into()
+    } else {
+        provided_name
+    };
     let ext = PathBuf::from(&name)
         .extension()
         .and_then(|e| e.to_str())
@@ -153,17 +192,20 @@ pub fn import_clipboard_image(
         .to_uppercase();
     let target_folder = folder.unwrap_or_default();
     let mut db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
-    let (asset, duplicate) = db.import_bytes(
-        &bytes,
-        &name,
-        &ext,
-        Some("Clipboard capture"),
-        None,
-        None,
-        None,
-        &target_folder,
-        &[],
-    )?;
+    let (asset, duplicate) = db.import_bytes(ImportBytesRequest {
+        bytes: &bytes,
+        orig_name: &name,
+        ext_upper: &ext,
+        custom_title: Some(&title),
+        custom_notes: None,
+        source_url: None,
+        poster_bytes: None,
+        folder: &target_folder,
+        extra_tags: &[],
+        width_hint: None,
+        height_hint: None,
+        duration_hint: None,
+    })?;
     if !duplicate {
         db.write_sync_manifest().ok();
     }
@@ -278,8 +320,8 @@ pub fn set_theme(theme: String, state: State<'_, AppState>) -> Result<(), String
 #[tauri::command]
 pub fn sync_vault_now(state: State<'_, AppState>) -> Result<SyncInfo, String> {
     let db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
-    db.write_sync_manifest()?;
     let full = db.load_state().map_err(|e| e.to_string())?;
+    db.write_sync_manifest_for_state(&full)?;
     Ok(full.sync)
 }
 
@@ -305,18 +347,27 @@ pub fn copy_file_to_clipboard(asset_id: String, state: State<'_, AppState>) -> R
         .get_asset_path(&asset_id)
         .ok_or_else(|| "Asset not found".to_string())?;
 
+    if !path.exists() {
+        return Err(format!("Asset file not found: {}", path.display()));
+    }
+
     #[cfg(target_os = "macos")]
     {
-        if path.exists() {
-            let escaped = path.to_string_lossy().replace('"', "\\\"");
-            let script = format!("set the clipboard to (POSIX file \"{escaped}\")");
-            let status = Command::new("osascript")
-                .args(["-e", &script])
-                .status()
-                .map_err(|e| e.to_string())?;
-            if status.success() {
-                return Ok(());
-            }
+        let status = Command::new("osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "set the clipboard to (POSIX file (item 1 of argv))",
+                "-e",
+                "end run",
+                "--",
+            ])
+            .arg(&path)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("Failed to copy file to clipboard".to_string());
         }
     }
     Ok(())
@@ -328,14 +379,38 @@ pub fn open_asset_in_app(asset_id: String, state: State<'_, AppState>) -> Result
     let path = db
         .get_asset_path(&asset_id)
         .ok_or_else(|| "Asset not found".to_string())?;
-    if path.exists() {
-        #[cfg(target_os = "macos")]
-        {
-            Command::new("open")
-                .arg(&path)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-        }
+    if !path.exists() {
+        return Err(format!("Asset file not found: {}", path.display()));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reveal_assets_in_finder(paths: Vec<String>) -> Result<(), String> {
+    let existing: Vec<PathBuf> = paths
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .collect();
+    if existing.is_empty() {
+        return Err("No asset files found to reveal".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg("-R")
+            .args(&existing)
+            .spawn()
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -346,14 +421,55 @@ pub fn reveal_asset_in_finder(asset_id: String, state: State<'_, AppState>) -> R
     let path = db
         .get_asset_path(&asset_id)
         .ok_or_else(|| "Asset not found".to_string())?;
-    if path.exists() {
-        #[cfg(target_os = "macos")]
-        {
-            Command::new("open")
-                .args(["-R", &path.to_string_lossy()])
-                .spawn()
-                .map_err(|e| e.to_string())?;
+    if !path.exists() {
+        return Err(format!("Asset file not found: {}", path.display()));
+    }
+    reveal_assets_in_finder(vec![path.to_string_lossy().to_string()])
+}
+
+#[tauri::command]
+pub fn get_mcp_config(state: State<'_, AppState>) -> Result<McpConfigInfo, String> {
+    let db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
+    let vault_path = db.vault_dir.to_string_lossy().to_string();
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("kestrel-mcp"));
         }
     }
-    Ok(())
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    candidates.push(manifest_dir.join("target").join("release").join("kestrel-mcp"));
+    candidates.push(manifest_dir.join("target").join("debug").join("kestrel-mcp"));
+
+    let chosen = candidates
+        .iter()
+        .find(|p| p.exists())
+        .cloned()
+        .unwrap_or_else(|| {
+            manifest_dir
+                .join("target")
+                .join("release")
+                .join("kestrel-mcp")
+        });
+    let binary_built = chosen.exists();
+    let binary_path = chosen.to_string_lossy().to_string();
+
+    let config_val = serde_json::json!({
+        "mcpServers": {
+            "linen": {
+                "command": binary_path,
+                "args": ["--vault", vault_path]
+            }
+        }
+    });
+    let config_json =
+        serde_json::to_string_pretty(&config_val).unwrap_or_else(|_| "{}".to_string());
+
+    Ok(McpConfigInfo {
+        binary_path,
+        vault_path,
+        config_json,
+        binary_built,
+    })
 }

@@ -1,32 +1,135 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SEED_ASSETS_SRC = path.resolve(__dirname, 'src-tauri/resources/seed-assets');
+const MAX_PROXY_BYTES = 50 * 1024 * 1024;
+const MAX_REDIRECT_HOPS = 5;
 
 const host = process.env.TAURI_DEV_HOST;
 const BROWSER_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
+function isDisallowedIpv4(host: string): boolean {
+  const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  const c = Number(m[3]);
+  const d = Number(m[4]);
+  if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+  if (a === 0 || a === 127 || a === 10) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+function isDisallowedIpv6(rawHost: string): boolean {
+  const h = rawHost.replace(/^\[|\]$/g, '').toLowerCase();
+  if (h === '::1' || h === '::' || h === '0:0:0:0:0:0:0:1' || h === '0:0:0:0:0:0:0:0') {
+    return true;
+  }
+  // IPv4-mapped IPv6 dotted form: ::ffff:127.0.0.1
+  const mappedDotted = h.match(/^(?:::ffff:|0:0:0:0:0:ffff:)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  if (mappedDotted) {
+    return isDisallowedIpv4(mappedDotted[1]);
+  }
+  // IPv4-mapped IPv6 hex form (Node WHATWG URL normalizes ::ffff:127.0.0.1 to ::ffff:7f00:1)
+  const mappedHex = h.match(/^(?:::ffff:|0:0:0:0:0:ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1], 16);
+    const lo = parseInt(mappedHex[2], 16);
+    const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return isDisallowedIpv4(ipv4);
+  }
+  // ULA fc00::/7
+  if (/^f[cd][0-9a-f]{0,2}:/.test(h)) {
+    return true;
+  }
+  // Link-local fe80::/10
+  if (/^fe[89ab][0-9a-f]:/.test(h) || /^fe80:/.test(h)) {
+    return true;
+  }
+  return false;
+}
+
 function isSafePublicHttpUrl(raw: string): boolean {
   try {
     const parsed = new URL(raw);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    const h = parsed.hostname.toLowerCase();
-    if (
-      h === 'localhost' ||
-      h === '0.0.0.0' ||
-      h === '::1' ||
-      h.endsWith('.local') ||
-      /^127\./.test(h) ||
-      /^10\./.test(h) ||
-      /^192\.168\./.test(h) ||
-      /^169\.254\./.test(h) ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(h)
-    ) {
+    const h = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) {
+      return false;
+    }
+    if (h.includes(':') || (h.startsWith('[') && h.endsWith(']'))) {
+      return !isDisallowedIpv6(h);
+    }
+    if (isDisallowedIpv4(h)) {
       return false;
     }
     return true;
   } catch {
     return false;
   }
+}
+
+async function safeFetch(
+  initialUrl: string,
+  init: RequestInit = {},
+  maxHops = MAX_REDIRECT_HOPS
+): Promise<{ res: Response; finalUrl: string }> {
+  let currentUrl = initialUrl;
+  let method = (init.method || 'GET').toUpperCase();
+  let body = init.body;
+
+  for (let hop = 0; hop <= maxHops; hop++) {
+    if (!isSafePublicHttpUrl(currentUrl)) {
+      throw new Error('Blocked unsafe or non-public URL');
+    }
+    const res = await fetch(currentUrl, {
+      ...init,
+      method,
+      body,
+      redirect: 'manual',
+    });
+    const isRedirect =
+      res.status === 301 ||
+      res.status === 302 ||
+      res.status === 303 ||
+      res.status === 307 ||
+      res.status === 308;
+    if (!isRedirect) {
+      return { res, finalUrl: currentUrl };
+    }
+    const location = res.headers.get('location');
+    await res.body?.cancel().catch(() => {});
+    if (!location) {
+      throw new Error('Redirect response missing Location header');
+    }
+    const nextUrl = new URL(location, currentUrl).toString();
+    if (!isSafePublicHttpUrl(nextUrl)) {
+      throw new Error('Blocked redirect to unsafe or non-public URL');
+    }
+    if (
+      res.status === 303 ||
+      ((res.status === 301 || res.status === 302) && method !== 'GET' && method !== 'HEAD')
+    ) {
+      method = 'GET';
+      body = undefined;
+    }
+    currentUrl = nextUrl;
+  }
+  throw new Error('Too many redirects');
+}
+
+function isAllowedLocalOrigin(origin: string | undefined): boolean {
+  if (!origin) return false;
+  return /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin);
 }
 
 function decodeHtml(str: string): string {
@@ -63,18 +166,34 @@ function resolveRelativeUrl(candidate: string | null | undefined, baseUrl: strin
   }
 }
 
+const tagAttrReCache = new Map<string, RegExp>();
+const metaReCache = new Map<string, RegExp>();
+const linkHrefReCache = new Map<string, RegExp>();
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function extractTagAttr(tag: string, attr: string): string | null {
-  const escaped = attr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const m = tag.match(new RegExp(`\\b${escaped}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i'));
+  let re = tagAttrReCache.get(attr);
+  if (!re) {
+    re = new RegExp(`\\b${escapeRegExp(attr)}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
+    tagAttrReCache.set(attr, re);
+  }
+  const m = tag.match(re);
   const raw = m?.[1] ?? m?.[2] ?? m?.[3];
   return raw ? decodeHtml(raw.trim()) : null;
 }
 
 function extractMeta(html: string, key: string): string | null {
-  const re = new RegExp(
-    `<meta[^>]+(?:property|name)=["']${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["'][^>]*>`,
-    'i'
-  );
+  let re = metaReCache.get(key);
+  if (!re) {
+    re = new RegExp(
+      `<meta[^>]+(?:property|name)=["']${escapeRegExp(key)}["'][^>]*>`,
+      'i'
+    );
+    metaReCache.set(key, re);
+  }
   const tag = html.match(re)?.[0];
   if (!tag) return null;
   return extractTagAttr(tag, 'content');
@@ -87,10 +206,14 @@ function extractHtmlTitle(html: string): string {
 }
 
 function extractLinkHref(html: string, relValue: string): string | null {
-  const re = new RegExp(
-    `<link[^>]+rel=["'][^"']*\\b${relValue.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b[^"']*["'][^>]*>`,
-    'i'
-  );
+  let re = linkHrefReCache.get(relValue);
+  if (!re) {
+    re = new RegExp(
+      `<link[^>]+rel=["'][^"']*\\b${escapeRegExp(relValue)}\\b[^"']*["'][^>]*>`,
+      'i'
+    );
+    linkHrefReCache.set(relValue, re);
+  }
   const tag = html.match(re)?.[0];
   if (!tag) return null;
   return extractTagAttr(tag, 'href');
@@ -99,11 +222,29 @@ function extractLinkHref(html: string, relValue: string): string | null {
 function pickBestFromSrcset(srcset: string): string | null {
   let bestUrl: string | null = null;
   let bestScore = -1;
-  for (const part of srcset.split(',')) {
-    const tokens = part.trim().split(/\s+/);
-    const url = tokens[0];
+  let i = 0;
+  const len = srcset.length;
+
+  while (i < len) {
+    while (i < len && /[\s,]/.test(srcset[i])) i++;
+    if (i >= len) break;
+
+    const urlStart = i;
+    while (i < len && !/\s/.test(srcset[i])) i++;
+    let url = srcset.slice(urlStart, i);
+    let descriptor = '';
+
+    if (url.endsWith(',')) {
+      url = url.replace(/,+$/, '');
+    } else {
+      while (i < len && /\s/.test(srcset[i])) i++;
+      const descStart = i;
+      while (i < len && srcset[i] !== ',') i++;
+      descriptor = srcset.slice(descStart, i).trim().split(/\s+/)[0] || '';
+      if (i < len && srcset[i] === ',') i++;
+    }
+
     if (!url) continue;
-    const descriptor = tokens[1] || '';
     let score = 1;
     if (/^\d+w$/i.test(descriptor)) score = parseInt(descriptor, 10);
     else if (/^\d+(\.\d+)?x$/i.test(descriptor)) score = parseFloat(descriptor) * 1000;
@@ -350,11 +491,12 @@ async function normalizeMuxUrl(rawUrl: string): Promise<string> {
   for (const quality of ['high.mp4', 'medium.mp4', 'low.mp4']) {
     const candidate = `https://stream.mux.com/${playbackId}/${quality}`;
     try {
-      const check = await fetch(candidate, {
+      const { res: check } = await safeFetch(candidate, {
         method: 'HEAD',
         headers: { 'User-Agent': BROWSER_UA },
         signal: AbortSignal.timeout(4000),
       });
+      await check.body?.cancel().catch(() => {});
       if (check.ok) return candidate;
     } catch {
       // try next quality
@@ -601,19 +743,25 @@ async function resolveRemoteMedia(inputUrl: string) {
 
   // 1. Direct media check via HEAD
   try {
-    const headRes = await fetch(rawUrl, {
+    const { res: headRes, finalUrl } = await safeFetch(rawUrl, {
       method: 'HEAD',
-      redirect: 'follow',
       headers: { 'User-Agent': BROWSER_UA },
       signal: AbortSignal.timeout(8000),
     });
     const ct = headRes.headers.get('content-type') || '';
+    await headRes.body?.cancel().catch(() => {});
     if (ct.startsWith('image/') || ct.startsWith('video/')) {
-      const finalUrl = headRes.url || rawUrl;
       const { ext, isVideo } = inferExt(finalUrl, ct);
       const sourceSite = detectSite(finalUrl);
+      const rawFile = finalUrl.split('?')[0].split('/').pop() || '';
+      let decodedFile = rawFile;
+      try {
+        decodedFile = decodeURIComponent(rawFile);
+      } catch {
+        // keep raw filename if percent-encoding is malformed
+      }
       const stem =
-        decodeURIComponent(finalUrl.split('?')[0].split('/').pop() || '')
+        decodedFile
           .replace(/\.[^.]+$/, '')
           .replace(/[-_]+/g, ' ')
           .trim() || `${sourceSite} capture`;
@@ -634,17 +782,20 @@ async function resolveRemoteMedia(inputUrl: string) {
     // Fall through to GET HTML
   }
 
-  const pageRes = await fetch(rawUrl, {
-    redirect: 'follow',
+  const { res: pageRes, finalUrl } = await safeFetch(rawUrl, {
     headers: {
       'User-Agent': BROWSER_UA,
       Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     },
     signal: AbortSignal.timeout(12000),
   });
-  const finalUrl = pageRes.url || rawUrl;
+  if (!pageRes.ok) {
+    await pageRes.body?.cancel().catch(() => {});
+    throw new Error(`HTTP ${pageRes.status} fetching URL`);
+  }
   const ct = (pageRes.headers.get('content-type') || '').toLowerCase();
   if (ct.startsWith('image/') || ct.startsWith('video/')) {
+    await pageRes.body?.cancel().catch(() => {});
     const { ext, isVideo } = inferExt(finalUrl, ct);
     const sourceSite = detectSite(finalUrl);
     return {
@@ -1011,12 +1162,14 @@ async function resolveRemoteMedia(inputUrl: string) {
       ).filter((u) => u !== hls.url && u.endsWith('.mp4'));
 
       for (const candidateMp4 of derivedMp4s) {
+        if (!isSafePublicHttpUrl(candidateMp4)) continue;
         try {
-          const check = await fetch(candidateMp4, {
+          const { res: check } = await safeFetch(candidateMp4, {
             method: 'HEAD',
             headers: { 'User-Agent': BROWSER_UA },
             signal: AbortSignal.timeout(4000),
           });
+          await check.body?.cancel().catch(() => {});
           const ctCheck = (check.headers.get('content-type') || '').toLowerCase();
           if (check.ok && (ctCheck.startsWith('video/') || ctCheck.includes('octet-stream'))) {
             chosenVideo = { ...hls, url: candidateMp4 };
@@ -1049,9 +1202,10 @@ async function resolveRemoteMedia(inputUrl: string) {
     if (bestPinImage) {
       const hiRes = bestPinImage.replace(/\/(236x|474x|564x|736x)\//, '/originals/');
       let chosen = bestPinImage;
-      if (hiRes !== bestPinImage) {
+      if (hiRes !== bestPinImage && isSafePublicHttpUrl(hiRes)) {
         try {
-          const check = await fetch(hiRes, { method: 'HEAD', signal: AbortSignal.timeout(4000) });
+          const { res: check } = await safeFetch(hiRes, { method: 'HEAD', signal: AbortSignal.timeout(4000) });
+          await check.body?.cancel().catch(() => {});
           if (check.ok) chosen = hiRes;
         } catch {
           // keep bestPinImage
@@ -1095,11 +1249,14 @@ async function resolveRemoteMedia(inputUrl: string) {
           if (rawImg) {
             const hiRes = rawImg.replace(/\/(236x|237x|474x|564x|736x)\//, '/originals/');
             let chosen = rawImg;
-            try {
-              const check = await fetch(hiRes, { method: 'HEAD', signal: AbortSignal.timeout(4000) });
-              if (check.ok) chosen = hiRes;
-            } catch {
-              // keep rawImg
+            if (isSafePublicHttpUrl(hiRes)) {
+              try {
+                const { res: check } = await safeFetch(hiRes, { method: 'HEAD', signal: AbortSignal.timeout(4000) });
+                await check.body?.cancel().catch(() => {});
+                if (check.ok) chosen = hiRes;
+              } catch {
+                // keep rawImg
+              }
             }
             const { ext } = inferExt(chosen, 'image/jpeg');
             return {
@@ -1148,14 +1305,14 @@ async function resolveRemoteMedia(inputUrl: string) {
   if (ogVideo && !isLikelyEmbedHtmlUrl(ogVideo)) {
     const resolvedVid = await normalizeMuxUrl(ogVideo);
     let { ext, isVideo } = inferExt(resolvedVid, '');
-    if (!isVideo) {
+    if (!isVideo && isSafePublicHttpUrl(resolvedVid)) {
       try {
-        const check = await fetch(resolvedVid, {
+        const { res: check } = await safeFetch(resolvedVid, {
           method: 'HEAD',
-          redirect: 'follow',
           headers: { 'User-Agent': BROWSER_UA },
           signal: AbortSignal.timeout(5000),
         });
+        await check.body?.cancel().catch(() => {});
         const ctHead = (check.headers.get('content-type') || '').toLowerCase();
         if (ctHead.startsWith('video/')) {
           ({ ext, isVideo } = inferExt(resolvedVid, ctHead));
@@ -1269,6 +1426,12 @@ function kestrelUrlResolverPlugin(): Plugin {
           const parsed = new URL(req.url || '', 'http://localhost');
           const target = parsed.searchParams.get('url') || '';
           const data = await resolveRemoteMedia(target);
+          if (!isSafePublicHttpUrl(data.mediaUrl)) {
+            throw new Error('Resolved media URL is not a safe public HTTP(S) URL');
+          }
+          if (data.posterUrl && !isSafePublicHttpUrl(data.posterUrl)) {
+            data.posterUrl = null;
+          }
           res.statusCode = 200;
           res.setHeader('Content-Type', 'application/json');
           res.end(JSON.stringify(data));
@@ -1293,19 +1456,56 @@ function kestrelUrlResolverPlugin(): Plugin {
           if (referer && isSafePublicHttpUrl(referer)) headers['Referer'] = referer;
           if (req.headers.range) headers['Range'] = String(req.headers.range);
 
-          const upstream = await fetch(target, {
-            redirect: 'follow',
-            headers,
-            signal: AbortSignal.timeout(20000),
-          });
+          const { res: upstream } = await safeFetch(
+            target,
+            {
+              headers,
+              signal: AbortSignal.timeout(20000),
+            },
+            MAX_REDIRECT_HOPS
+          );
+
+          const contentLength = Number(upstream.headers.get('content-length') || '0');
+          if (Number.isFinite(contentLength) && contentLength > MAX_PROXY_BYTES) {
+            await upstream.body?.cancel().catch(() => {});
+            res.statusCode = 413;
+            res.end('Media exceeds size limit');
+            return;
+          }
+
+          const chunks: Uint8Array[] = [];
+          let totalBytes = 0;
+          if (upstream.body) {
+            const reader = upstream.body.getReader();
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value) {
+                totalBytes += value.byteLength;
+                if (totalBytes > MAX_PROXY_BYTES) {
+                  await reader.cancel().catch(() => {});
+                  res.statusCode = 413;
+                  res.end('Media exceeds size limit');
+                  return;
+                }
+                chunks.push(value);
+              }
+            }
+          }
+
+          const buf = Buffer.concat(chunks, totalBytes);
           res.statusCode = upstream.status;
-          const passthrough = ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control'];
+          const passthrough = ['content-type', 'content-range', 'accept-ranges', 'cache-control'];
           for (const h of passthrough) {
             const v = upstream.headers.get(h);
             if (v) res.setHeader(h, v);
           }
-          res.setHeader('Access-Control-Allow-Origin', '*');
-          const buf = Buffer.from(await upstream.arrayBuffer());
+          const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+          if (isAllowedLocalOrigin(origin)) {
+            res.setHeader('Access-Control-Allow-Origin', origin!);
+            res.setHeader('Vary', 'Origin');
+          }
+          res.setHeader('content-length', String(buf.byteLength));
           res.end(buf);
         } catch {
           res.statusCode = 502;
@@ -1316,8 +1516,75 @@ function kestrelUrlResolverPlugin(): Plugin {
   };
 }
 
+function getMimeType(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
+  if (ext === '.png') return 'image/png';
+  if (ext === '.webp') return 'image/webp';
+  if (ext === '.gif') return 'image/gif';
+  if (ext === '.svg') return 'image/svg+xml';
+  if (ext === '.mp4') return 'video/mp4';
+  if (ext === '.webm') return 'video/webm';
+  return 'application/octet-stream';
+}
+
+function createSeedAssetsMiddleware() {
+  return (req: { url?: string }, res: { statusCode: number; setHeader: (k: string, v: string) => void; end: (chunk?: unknown) => void }, next: () => void) => {
+    const reqPath = (req.url || '').split('?')[0];
+    if (!reqPath.startsWith('/seed-assets/')) {
+      next();
+      return;
+    }
+    const relName = reqPath.slice('/seed-assets/'.length);
+    let decoded = relName;
+    try {
+      decoded = decodeURIComponent(relName);
+    } catch {
+      res.statusCode = 400;
+      res.end('Bad request');
+      return;
+    }
+    const resolved = path.resolve(SEED_ASSETS_SRC, decoded);
+    if (!resolved.startsWith(SEED_ASSETS_SRC + path.sep) || !fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      res.statusCode = 404;
+      res.end('Not found');
+      return;
+    }
+    res.statusCode = 200;
+    res.setHeader('Content-Type', getMimeType(resolved));
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    fs.createReadStream(resolved).pipe(res as unknown as NodeJS.WritableStream);
+  };
+}
+
+function kestrelSeedAssetsPlugin(): Plugin {
+  let outDir = path.resolve(__dirname, 'dist');
+  return {
+    name: 'kestrel-seed-assets',
+    configResolved(config) {
+      outDir = path.resolve(config.root, config.build.outDir);
+    },
+    configureServer(server) {
+      server.middlewares.use(createSeedAssetsMiddleware());
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(createSeedAssetsMiddleware());
+    },
+    closeBundle() {
+      if (!fs.existsSync(SEED_ASSETS_SRC)) return;
+      const destDir = path.join(outDir, 'seed-assets');
+      fs.mkdirSync(destDir, { recursive: true });
+      for (const entry of fs.readdirSync(SEED_ASSETS_SRC, { withFileTypes: true })) {
+        if (entry.isFile()) {
+          fs.copyFileSync(path.join(SEED_ASSETS_SRC, entry.name), path.join(destDir, entry.name));
+        }
+      }
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), kestrelUrlResolverPlugin()],
+  plugins: [react(), kestrelUrlResolverPlugin(), kestrelSeedAssetsPlugin()],
   clearScreen: false,
   server: {
     port: 1420,

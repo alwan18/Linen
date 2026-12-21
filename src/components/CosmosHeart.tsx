@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 const COSMOS_HEART_PATH =
   'M12 7.392C18-.366 29 11.19 12 20.5-5 11.19 6-.366 12 7.392Z';
@@ -20,6 +20,9 @@ export function CosmosHeart({
       setPopping(true);
       const t = window.setTimeout(() => setPopping(false), 360);
       return () => window.clearTimeout(t);
+    }
+    if (!liked) {
+      setPopping(false);
     }
     return undefined;
   }, [liked]);

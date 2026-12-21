@@ -1,6 +1,6 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
-import type { Asset, AssetUpdatePayload, Collection, SyncInfo, VaultState } from '../types';
+import type { Asset, AssetUpdatePayload, Collection, McpConfigInfo, SyncInfo, VaultState } from '../types';
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -15,6 +15,20 @@ export function resolveAssetSrc(asset: Asset): string {
     }
   }
   return asset.seedUrl || asset.filePath;
+}
+
+export function resolveAssetPoster(asset: Asset): string | null {
+  const raw = asset.posterUrl;
+  if (!raw) return null;
+  if (/^(https?:|data:|blob:|asset:|\/api\/)/i.test(raw)) return raw;
+  if (isTauriRuntime()) {
+    try {
+      return convertFileSrc(raw);
+    } catch {
+      return null;
+    }
+  }
+  return raw;
 }
 
 const FALLBACK_COLLECTIONS: Collection[] = [
@@ -545,6 +559,12 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+function resolveFallbackGroup(folder: string): string {
+  if (!folder) return '';
+  const hit = FALLBACK_COLLECTIONS.find((c) => c.name === folder || c.id === folder);
+  return hit ? hit.parent || hit.name : folder;
+}
+
 export const vaultApi = {
   async loadState(): Promise<VaultState> {
     if (isTauriRuntime()) {
@@ -557,6 +577,17 @@ export const vaultApi = {
     } catch {
       // ignore storage errors
     }
+    let savedTheme: 'dark' | 'light' = 'dark';
+    try {
+      const rawMode = localStorage.getItem('kestrel-theme-mode');
+      if (rawMode === 'light' || rawMode === 'dark') {
+        savedTheme = rawMode;
+      } else {
+        savedTheme = window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      }
+    } catch {
+      // ignore storage errors
+    }
     return {
       assets: FALLBACK_ASSETS.map((a) => ({ ...a, tags: [...a.tags], colors: [...a.colors] })),
       collections: FALLBACK_COLLECTIONS.map((c) => ({
@@ -564,13 +595,11 @@ export const vaultApi = {
         icon: savedIcons[c.id] || savedIcons[c.name] || c.icon,
       })),
       sync: {
-        vaultPath: '~/Kestrel Vault',
-        isGoogleDrive: false,
-        detectedDrivePath: '~/Library/CloudStorage/GoogleDrive/My Drive/Kestrel Vault',
+        vaultPath: '~/Linen Vault',
         lastSyncedLabel: '2s ago',
         totalAssets: FALLBACK_ASSETS.length,
       },
-      theme: (localStorage.getItem('kestrel-theme') as 'dark' | 'light') || 'dark',
+      theme: savedTheme,
     };
   },
 
@@ -601,9 +630,27 @@ export const vaultApi = {
     }
 
     const res = await fetch(`/api/resolve-url?url=${encodeURIComponent(url)}`);
-    const data = (await res.json()) as ResolvedUrlResponse & { error?: string };
-    if (!res.ok || data.error) {
-      throw new Error(data.error || 'Could not resolve media from URL');
+    let data: (ResolvedUrlResponse & { error?: string }) | null = null;
+    try {
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        data = (await res.json()) as ResolvedUrlResponse & { error?: string };
+      } else {
+        const text = await res.text();
+        if (text.trim().startsWith('{')) {
+          data = JSON.parse(text) as ResolvedUrlResponse & { error?: string };
+        }
+      }
+    } catch {
+      data = null;
+    }
+    if (!res.ok || !data || data.error) {
+      throw new Error(
+        data?.error ||
+          (!res.ok
+            ? `URL resolver failed (HTTP ${res.status})`
+            : 'Could not resolve media from URL')
+      );
     }
 
     const proxiedMedia = `/api/media-proxy?url=${encodeURIComponent(data.mediaUrl)}&referer=${encodeURIComponent(data.sourceUrl)}`;
@@ -655,7 +702,7 @@ export const vaultApi = {
       imported: formatNowStamp(),
       rating: 4,
       folder,
-      collectionGroup: folder,
+      collectionGroup: resolveFallbackGroup(folder),
       tags,
       colors: analysis.colors,
       tone: 'concrete',
@@ -723,7 +770,7 @@ export const vaultApi = {
       imported: formatNowStamp(),
       rating: 4,
       folder,
-      collectionGroup: folder,
+      collectionGroup: resolveFallbackGroup(folder),
       tags: [],
       colors: analysis.colors,
       tone: 'concrete',
@@ -744,20 +791,6 @@ export const vaultApi = {
     if (isTauriRuntime()) {
       await invoke('update_asset', { payload });
     }
-  },
-
-  async addTag(assetId: string, tag: string): Promise<string[] | null> {
-    if (isTauriRuntime()) {
-      return invoke<string[]>('add_tag', { assetId, tag });
-    }
-    return null;
-  },
-
-  async removeTag(assetId: string, tag: string): Promise<string[] | null> {
-    if (isTauriRuntime()) {
-      return invoke<string[]>('remove_tag', { assetId, tag });
-    }
-    return null;
   },
 
   async createCollection(name: string, parent?: string | null, icon?: string): Promise<Collection> {
@@ -815,7 +848,6 @@ export const vaultApi = {
   },
 
   async setTheme(theme: 'dark' | 'light'): Promise<void> {
-    localStorage.setItem('kestrel-theme', theme);
     if (isTauriRuntime()) {
       await invoke('set_theme', { theme });
     }
@@ -830,14 +862,9 @@ export const vaultApi = {
 
   async pickVaultFolder(): Promise<VaultState | null> {
     if (!isTauriRuntime()) return null;
-    const selected = await openDialog({ directory: true, multiple: false, title: 'Choose Kestrel Vault Folder (e.g. inside Google Drive)' });
+    const selected = await openDialog({ directory: true, multiple: false, title: 'Choose Linen Vault Folder' });
     if (!selected || Array.isArray(selected)) return null;
     return invoke<VaultState>('switch_vault_folder', { path: selected });
-  },
-
-  async switchVaultFolder(path: string): Promise<VaultState | null> {
-    if (!isTauriRuntime()) return null;
-    return invoke<VaultState>('switch_vault_folder', { path });
   },
 
   async copyFile(assetId: string, filename: string): Promise<void> {
@@ -868,5 +895,38 @@ export const vaultApi = {
     if (isTauriRuntime()) {
       await invoke('reveal_asset_in_finder', { assetId });
     }
+  },
+
+  async revealAssetsInFinder(paths: string[]): Promise<void> {
+    if (paths.length === 0) return;
+    if (isTauriRuntime()) {
+      await invoke('reveal_assets_in_finder', { paths });
+    }
+  },
+
+  async getMcpConfig(vaultPathFallback = '~/Linen Vault'): Promise<McpConfigInfo> {
+    if (isTauriRuntime()) {
+      return invoke<McpConfigInfo>('get_mcp_config');
+    }
+    const binaryPath =
+      '/Users/alwanrosyadi/.gemini/antigravity/scratch/kestrel-app/src-tauri/target/release/kestrel-mcp';
+    const configJson = JSON.stringify(
+      {
+        mcpServers: {
+          linen: {
+            command: binaryPath,
+            args: ['--vault', vaultPathFallback],
+          },
+        },
+      },
+      null,
+      2
+    );
+    return {
+      binaryPath,
+      vaultPath: vaultPathFallback,
+      configJson,
+      binaryBuilt: true,
+    };
   },
 };

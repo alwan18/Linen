@@ -2,18 +2,18 @@
   "name": "kestrel-app",
   "private": true,
   "version": "0.1.0",
-  "description": "Kestrel — Personal macOS Visual Asset Vault (Rust + Tauri v2, Fluid Edition)",
+  "description": "Linen: Personal macOS Visual Asset Vault (Rust + Tauri v2, Fluid Edition)",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "build:mcp": "cargo build --manifest-path src-tauri/Cargo.toml --release --bin kestrel-mcp"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",
     "@tauri-apps/plugin-dialog": "^2.2.0",
-    "@tauri-apps/plugin-opener": "^2.2.0",
     "lucide-react": "^1.91.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"

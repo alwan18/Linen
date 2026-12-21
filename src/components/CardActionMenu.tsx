@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { PhIcon } from '../icons';
 import { resolveAssetSrc } from '../api/vault';
+import { isVideoType } from './AssetMedia';
 import type { Asset } from '../types';
 
 export interface CardMenuAnchor {
@@ -57,14 +58,28 @@ export function CardActionMenu({
     ready: false,
   });
   const menuRef = useRef<HTMLDivElement>(null);
+  const followRafRef = useRef<number | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const cancelFollowRaf = () => {
+    if (followRafRef.current !== null) {
+      cancelAnimationFrame(followRafRef.current);
+      followRafRef.current = null;
+    }
+  };
+
+  useEffect(() => () => cancelFollowRaf(), []);
 
   useEffect(() => {
     if (menu) {
+      cancelFollowRaf();
       setRetained(menu);
       setFollow((prev) => ({ ...prev, visible: false, ready: false }));
       const raf = requestAnimationFrame(() => setIsOpen(true));
       return () => cancelAnimationFrame(raf);
     }
+    cancelFollowRaf();
     setIsOpen(false);
     const timer = window.setTimeout(() => setRetained(null), 160);
     return () => window.clearTimeout(timer);
@@ -114,17 +129,17 @@ export function CardActionMenu({
         return;
       }
       if (menuRef.current && target && !menuRef.current.contains(target)) {
-        onClose();
+        onCloseRef.current();
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
-    const onScroll = () => onClose();
+    const onScroll = () => onCloseRef.current();
 
     window.addEventListener('mousedown', onMouseDown);
     window.addEventListener('keydown', onKeyDown, true);
@@ -134,32 +149,36 @@ export function CardActionMenu({
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('scroll', onScroll, true);
     };
-  }, [menu, onClose]);
+  }, [menu]);
 
   if (!activeMenu || !asset || !pos) return null;
 
   const handleRowEnter = (el: HTMLElement, danger = false) => {
     const y = el.offsetTop;
     const h = el.offsetHeight;
-    setFollow((prev) => {
-      if (!prev.visible) {
-        requestAnimationFrame(() => {
-          setFollow((cur) => (cur.visible ? { ...cur, ready: true } : cur));
-        });
-        return { y, h, visible: true, danger, ready: false };
-      }
-      return { y, h, visible: true, danger, ready: true };
-    });
+    if (!follow.visible) {
+      cancelFollowRaf();
+      setFollow({ y, h, visible: true, danger, ready: false });
+      followRafRef.current = requestAnimationFrame(() => {
+        followRafRef.current = null;
+        setFollow((cur) => (cur.visible ? { ...cur, ready: true } : cur));
+      });
+    } else {
+      setFollow({ y, h, visible: true, danger, ready: true });
+    }
   };
 
   return createPortal(
     <div
       ref={menuRef}
-      className={`card-action-menu ${isOpen ? 'is-open' : 'is-closing'}`}
+      className={`card-action-menu ${isOpen ? 'is-open' : ''}`}
       role="menu"
       aria-label={`Actions for ${asset.title}`}
       aria-hidden={!isOpen}
-      onMouseLeave={() => setFollow((prev) => ({ ...prev, visible: false, ready: false }))}
+      onMouseLeave={() => {
+        cancelFollowRaf();
+        setFollow((prev) => ({ ...prev, visible: false, ready: false }));
+      }}
       style={
         {
           left: pos.left,
@@ -207,7 +226,7 @@ export function CardActionMenu({
           onCopyFile(asset);
         }}
       >
-        <span>Copy {['MP4', 'MOV', 'WEBM'].includes(asset.assetType.toUpperCase()) ? 'video' : 'image'}</span>
+        <span>Copy {isVideoType(asset.assetType, resolveAssetSrc(asset)) ? 'video' : 'image'}</span>
         <PhIcon name="copy" size={17} />
       </button>
 

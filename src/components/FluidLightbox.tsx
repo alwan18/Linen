@@ -1,7 +1,7 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { PhIcon } from '../icons';
-import { prefersReducedMotion, SpringValue } from '../physics';
-import { resolveAssetSrc } from '../api/vault';
+import { prefersReducedMotion } from '../physics';
+import { resolveAssetPoster, resolveAssetSrc } from '../api/vault';
 import { colorDistanceHex } from '../utils/color';
 import { useModalFocusTrap } from '../utils/focusTrap';
 import { AssetMedia } from './AssetMedia';
@@ -10,10 +10,8 @@ import type { Asset } from '../types';
 
 interface FluidLightboxProps {
   asset: Asset;
-  assets: Asset[];
   allAssets: Asset[];
   quickSaveFolder: string;
-  isGoogleDrive: boolean;
   infoOpen: boolean;
   isCollectionMenuOpen: boolean;
   isActionMenuOpen: boolean;
@@ -37,10 +35,8 @@ interface FluidLightboxProps {
 
 export function FluidLightbox({
   asset,
-  assets,
   allAssets,
   quickSaveFolder,
-  isGoogleDrive,
   infoOpen,
   isCollectionMenuOpen,
   isActionMenuOpen,
@@ -65,12 +61,10 @@ export function FluidLightbox({
   const [drawerTab, setDrawerTab] = useState<'collections' | 'specs'>('collections');
 
   const sheetRef = useRef<HTMLDivElement>(null);
-  const scrimRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const closingRef = useRef(false);
   const exitRafRef = useRef<number | null>(null);
   useModalFocusTrap(sheetRef, true);
-  const parentDepthSpring = useRef(new SpringValue(0));
 
   useEffect(() => {
     setActiveSwatch(asset.colors[0] || '#FFFFFF');
@@ -119,55 +113,46 @@ export function FluidLightbox({
       .slice(0, 12);
   }, [allAssets, asset]);
 
-  // Smooth synchronized entrance
+  // Full-bleed preview entrance (keep parent window unscaled with no overlay scrim)
   useEffect(() => {
     const sheet = sheetRef.current;
-    parentDepthSpring.current.animateTo(1, {
-      dampingRatio: 1.0,
-      response: 0.28,
-      onUpdate: onParentDepth,
-    });
+    onParentDepth(0);
     if (sheet && !prefersReducedMotion()) {
       sheet.animate(
         [
-          { opacity: 0, transform: 'translate3d(0, 12px, 0) scale(0.985)' },
-          { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+          { opacity: 0 },
+          { opacity: 1 },
         ],
-        { duration: 220, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+        { duration: 170, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
       );
     }
     return () => {
-      parentDepthSpring.current.stop();
       if (exitRafRef.current !== null) cancelAnimationFrame(exitRafRef.current);
+      onParentDepth(0);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Synchronized, zero-blur-flicker close (180ms)
+  // Clean zero-flicker fade close (150ms)
   const triggerClose = () => {
     if (closingRef.current) return;
     closingRef.current = true;
-    parentDepthSpring.current.stop();
 
     const sheet = sheetRef.current;
-    const scrim = scrimRef.current;
     if (prefersReducedMotion() || !sheet) {
       onParentDepth(0);
       onClose();
       return;
     }
 
-    const duration = 175;
+    const duration = 150;
     const startTime = performance.now();
     const tick = (now: number) => {
       const t = Math.min(1, (now - startTime) / duration);
       const ease = 1 - Math.pow(1 - t, 3);
       const inv = 1 - ease;
 
-      onParentDepth(inv);
       sheet.style.opacity = inv.toFixed(3);
-      sheet.style.transform = `translate3d(0, ${(ease * 12).toFixed(2)}px, 0) scale(${(1 - ease * 0.015).toFixed(4)})`;
-      if (scrim) scrim.style.opacity = inv.toFixed(3);
 
       if (t < 1) {
         exitRafRef.current = requestAnimationFrame(tick);
@@ -183,22 +168,28 @@ export function FluidLightbox({
   // Keyboard navigation
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const tag = (document.activeElement as HTMLElement | null)?.tagName;
+      if (isCollectionMenuOpen || isActionMenuOpen || document.querySelector('.confirm-dialog')) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const tag = activeEl?.tagName;
       const inInput = tag === 'INPUT' || tag === 'TEXTAREA';
+      const inInteractive = Boolean(
+        activeEl?.closest('button, a, video, [role="slider"], [role="option"]')
+      );
       if (e.key === 'Escape') {
-        if (isCollectionMenuOpen || isActionMenuOpen) return;
         e.preventDefault();
         triggerClose();
-      } else if (!inInput && e.key === ' ') {
+      } else if (!inInput && !inInteractive && e.key === ' ') {
         e.preventDefault();
         triggerClose();
       } else if (!inInput && e.key === 'ArrowRight') {
         e.preventDefault();
+        e.stopPropagation();
         onStep(1);
       } else if (!inInput && e.key === 'ArrowLeft') {
         e.preventDefault();
+        e.stopPropagation();
         onStep(-1);
-      } else if (!inInput && e.key.toLowerCase() === 'i') {
+      } else if (!inInput && !e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'i') {
         e.preventDefault();
         onInfoOpenChange(!infoOpen);
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c' && !inInput) {
@@ -211,99 +202,98 @@ export function FluidLightbox({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [asset, infoOpen, isCollectionMenuOpen, isActionMenuOpen, assets.length]);
+  }, [asset, infoOpen, isCollectionMenuOpen, isActionMenuOpen]);
 
   return (
     <div className="lightbox-layer" role="dialog" aria-modal="true" aria-label={asset.title}>
-      <div className="lightbox-scrim" ref={scrimRef} onClick={triggerClose} />
       <div className="lb-savee-shell" ref={sheetRef}>
         {/* MAIN FULL-BLEED STAGE COLUMN */}
         <div className="lb-savee-main">
-          {/* Scrollable Framed Stage Container + Discovery Grid (Board 20 / 21) */}
+          {/* Pinned Top Bar aligned with macOS window controls */}
+          <header className="lb-savee-topbar" data-tauri-drag-region>
+            <div className="lb-savee-left">
+              <button
+                type="button"
+                className="lb-savee-circle pressable"
+                onClick={triggerClose}
+                title="Back to gallery (Esc)"
+                aria-label="Back to gallery"
+              >
+                <PhIcon name="caret-left" size={16} />
+              </button>
+            </div>
+
+            <div className="lb-savee-right">
+              <button
+                type="button"
+                className={`lb-savee-picker-pill ${isCollectionMenuOpen ? 'is-active' : ''}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenCollectionMenu(
+                    asset,
+                    e.currentTarget.getBoundingClientRect(),
+                    e.currentTarget
+                  );
+                }}
+                aria-label={`Choose collection for ${asset.title}`}
+                aria-haspopup="dialog"
+                aria-expanded={isCollectionMenuOpen}
+              >
+                <span className="lb-savee-picker-label">{displayCollection}</span>
+                <CosmosChevron open={isCollectionMenuOpen} size={14} />
+              </button>
+
+              <button
+                type="button"
+                className={`lb-savee-save-pill pressable ${isSavedToTarget ? 'is-saved' : ''}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onQuickSave(asset, e.currentTarget.getBoundingClientRect(), e.currentTarget);
+                }}
+              >
+                {isSavedToTarget ? 'Saved' : 'Save'}
+              </button>
+
+              <button
+                type="button"
+                className={`lb-savee-circle ${asset.bookmarked ? 'is-bookmarked' : ''}`}
+                onClick={onToggleBookmark}
+                title={asset.bookmarked ? 'Remove Bookmark' : 'Bookmark'}
+                aria-label={asset.bookmarked ? 'Remove Bookmark' : 'Bookmark'}
+                aria-pressed={asset.bookmarked}
+              >
+                <CosmosHeart key={asset.id} liked={asset.bookmarked} size={17} />
+              </button>
+
+              <button
+                type="button"
+                className={`lb-savee-circle ${isActionMenuOpen ? 'is-active' : ''}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenActionMenu(
+                    asset,
+                    e.currentTarget.getBoundingClientRect(),
+                    e.currentTarget
+                  );
+                }}
+                title="More actions"
+                aria-label={`More actions for ${asset.title}`}
+                aria-haspopup="menu"
+                aria-expanded={isActionMenuOpen}
+              >
+                <PhIcon name="dots-three" size={17} />
+              </button>
+            </div>
+          </header>
+
+          {/* Scrollable Full-Bleed Stage + Discovery Grid */}
           <div className="lb-savee-scroll" ref={scrollRef}>
             <div
-              className="lb-savee-stage-card"
+              className={`lb-savee-stage-card ${similarAssets.length === 0 ? 'is-solo' : ''}`}
               onClick={(e) => {
                 if (e.target === e.currentTarget) triggerClose();
               }}
             >
-              {/* Minimal Savee + Cosmos Top Bar inside Framed Stage */}
-              <header className="lb-savee-topbar">
-                <div className="lb-savee-left">
-                  <button
-                    type="button"
-                    className="lb-savee-circle pressable"
-                    onClick={triggerClose}
-                    title="Back to gallery (Esc)"
-                    aria-label="Back to gallery"
-                  >
-                    <PhIcon name="caret-left" size={16} />
-                  </button>
-                </div>
-
-                <div className="lb-savee-right">
-                  <button
-                    type="button"
-                    className={`lb-savee-picker-pill ${isCollectionMenuOpen ? 'is-active' : ''}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onOpenCollectionMenu(
-                        asset,
-                        e.currentTarget.getBoundingClientRect(),
-                        e.currentTarget
-                      );
-                    }}
-                    aria-label={`Choose collection for ${asset.title}`}
-                    aria-haspopup="dialog"
-                    aria-expanded={isCollectionMenuOpen}
-                  >
-                    <span className="lb-savee-picker-label">{displayCollection}</span>
-                    <CosmosChevron open={isCollectionMenuOpen} size={14} />
-                  </button>
-
-                  <button
-                    type="button"
-                    className={`lb-savee-save-pill pressable ${isSavedToTarget ? 'is-saved' : ''}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onQuickSave(asset, e.currentTarget.getBoundingClientRect(), e.currentTarget);
-                    }}
-                  >
-                    {isSavedToTarget ? 'Saved' : 'Save'}
-                  </button>
-
-                  <button
-                    type="button"
-                    className={`lb-savee-circle ${asset.bookmarked ? 'is-bookmarked' : ''}`}
-                    onClick={onToggleBookmark}
-                    title={asset.bookmarked ? 'Remove Bookmark' : 'Bookmark'}
-                    aria-label={asset.bookmarked ? 'Remove Bookmark' : 'Bookmark'}
-                    aria-pressed={asset.bookmarked}
-                  >
-                    <CosmosHeart liked={asset.bookmarked} size={17} />
-                  </button>
-
-                  <button
-                    type="button"
-                    className={`lb-savee-circle ${isActionMenuOpen ? 'is-active' : ''}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onOpenActionMenu(
-                        asset,
-                        e.currentTarget.getBoundingClientRect(),
-                        e.currentTarget
-                      );
-                    }}
-                    title="More actions"
-                    aria-label={`More actions for ${asset.title}`}
-                    aria-haspopup="menu"
-                    aria-expanded={isActionMenuOpen}
-                  >
-                    <PhIcon name="dots-three" size={17} />
-                  </button>
-                </div>
-              </header>
-
               <div
                 className="lb-savee-hero-stage"
                 onClick={(e) => {
@@ -313,7 +303,7 @@ export function FluidLightbox({
                 <div className="lb-savee-hero-frame">
                   <AssetMedia
                     src={src}
-                    poster={asset.posterUrl}
+                    poster={resolveAssetPoster(asset)}
                     alt={asset.title}
                     filename={asset.filename}
                     assetType={asset.assetType}
@@ -326,9 +316,6 @@ export function FluidLightbox({
 
             {similarAssets.length > 0 && (
               <section className="lb-savee-similar" aria-label="Similar in your vault">
-                <div className="lb-savee-similar-head">
-                  <span className="lb-savee-similar-title">Similar in your vault</span>
-                </div>
                 <div className={`lb-savee-similar-grid ${infoOpen ? 'is-compact' : ''}`}>
                   {similarAssets.map((item) => (
                     <button
@@ -340,7 +327,7 @@ export function FluidLightbox({
                     >
                       <AssetMedia
                         src={resolveAssetSrc(item)}
-                        poster={item.posterUrl}
+                        poster={resolveAssetPoster(item)}
                         alt={item.title}
                         filename={item.filename}
                         assetType={item.assetType}
@@ -359,6 +346,7 @@ export function FluidLightbox({
           className={`lb-savee-drawer ${infoOpen ? 'is-open' : ''}`}
           aria-label="Asset details"
           aria-hidden={!infoOpen}
+          inert={!infoOpen || undefined}
         >
           <div className="lb-savee-drawer-inner">
             <div className="lb-savee-drawer-body">
@@ -481,7 +469,7 @@ export function FluidLightbox({
                         <span className="lb-savee-board-thumb">
                           <AssetMedia
                             src={resolveAssetSrc(activeCollectionSummary.thumb)}
-                            poster={activeCollectionSummary.thumb.posterUrl}
+                            poster={resolveAssetPoster(activeCollectionSummary.thumb)}
                             alt={activeCollectionSummary.name}
                             assetType={activeCollectionSummary.thumb.assetType}
                             mode="thumb"
@@ -511,7 +499,7 @@ export function FluidLightbox({
                       </div>
                       <div className="lb-savee-spec-row">
                         <span className="lb-savee-spec-k">Vault</span>
-                        <span className="lb-savee-spec-v">{isGoogleDrive ? 'Google Drive' : 'Local Vault'}</span>
+                        <span className="lb-savee-spec-v">Local Vault</span>
                       </div>
                       <div className="lb-savee-spec-row">
                         <span className="lb-savee-spec-k">Source</span>

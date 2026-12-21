@@ -1,6 +1,13 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { COLLECTION_ICONS, PhIcon, resolveCanonicalIconId } from '../icons';
+import {
+  getCollectionIcons,
+  isAllLucideIconsLoaded,
+  loadAllLucideIcons,
+  PhIcon,
+  resolveCanonicalIconId,
+  type CollectionIconOption,
+} from '../icons';
 
 export interface IconPickerAnchor {
   currentIcon: string;
@@ -20,11 +27,16 @@ interface CollectionIconPickerProps {
   onClose: () => void;
 }
 
-export function CollectionIconPicker({ picker, onClose }: CollectionIconPickerProps) {
+export const CollectionIconPicker = React.memo(function CollectionIconPicker({
+  picker,
+  onClose,
+}: CollectionIconPickerProps) {
   const [retained, setRetained] = useState<IconPickerAnchor | null>(picker);
   const [phase, setPhase] = useState<PickerPhase>(picker ? 'open' : 'closed');
   const [query, setQuery] = useState('');
   const [visibleCount, setVisibleCount] = useState(INITIAL_BATCH);
+  const [catalog, setCatalog] = useState<CollectionIconOption[]>(() => getCollectionIcons());
+  const [loadingCatalog, setLoadingCatalog] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const gridRef = useRef<HTMLDivElement>(null);
@@ -66,9 +78,23 @@ export function CollectionIconPicker({ picker, onClose }: CollectionIconPickerPr
   }, [picker]);
 
   useEffect(() => {
-    setVisibleCount(INITIAL_BATCH);
-    if (gridRef.current) gridRef.current.scrollTop = 0;
-  }, [query]);
+    if (!picker || isAllLucideIconsLoaded()) return;
+    let cancelled = false;
+    setLoadingCatalog(true);
+    loadAllLucideIcons()
+      .then((all) => {
+        if (!cancelled) {
+          setCatalog(all);
+          setLoadingCatalog(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setLoadingCatalog(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [picker]);
 
   useEffect(() => {
     if (!picker) return;
@@ -124,12 +150,12 @@ export function CollectionIconPicker({ picker, onClose }: CollectionIconPickerPr
 
   const filteredIcons = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return COLLECTION_ICONS;
+    if (!q) return catalog;
     const tokens = q.split(/\s+/).filter(Boolean);
-    return COLLECTION_ICONS.filter((item) =>
+    return catalog.filter((item) =>
       tokens.every((t) => item.searchText.includes(t))
     );
-  }, [query]);
+  }, [catalog, query]);
 
   const visibleIcons = useMemo(
     () => filteredIcons.slice(0, visibleCount),
@@ -173,8 +199,16 @@ export function CollectionIconPicker({ picker, onClose }: CollectionIconPickerPr
           type="text"
           className="icon-picker-search-input"
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder={`Search ${COLLECTION_ICONS.length.toLocaleString()} Lucide icons...`}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setVisibleCount(INITIAL_BATCH);
+            if (gridRef.current) gridRef.current.scrollTop = 0;
+          }}
+          placeholder={
+            loadingCatalog
+              ? 'Loading Lucide icons...'
+              : `Search ${catalog.length.toLocaleString()} Lucide icons...`
+          }
           aria-label="Search Lucide icons"
         />
         {query ? (
@@ -183,6 +217,8 @@ export function CollectionIconPicker({ picker, onClose }: CollectionIconPickerPr
             className="icon-picker-clear"
             onClick={() => {
               setQuery('');
+              setVisibleCount(INITIAL_BATCH);
+              if (gridRef.current) gridRef.current.scrollTop = 0;
               searchRef.current?.focus();
             }}
             aria-label="Clear icon search"
@@ -191,7 +227,7 @@ export function CollectionIconPicker({ picker, onClose }: CollectionIconPickerPr
           </button>
         ) : (
           <span className="icon-picker-count" aria-hidden="true">
-            {COLLECTION_ICONS.length.toLocaleString()}
+            {loadingCatalog ? '...' : catalog.length.toLocaleString()}
           </span>
         )}
       </div>
@@ -201,34 +237,44 @@ export function CollectionIconPicker({ picker, onClose }: CollectionIconPickerPr
         className="icon-picker-grid"
         role="listbox"
         aria-label="Lucide icons"
+        aria-busy={loadingCatalog || undefined}
         onScroll={handleGridScroll}
       >
         {visibleIcons.length === 0 ? (
-          <div className="icon-picker-empty">No matching Lucide icons</div>
+          <div className="icon-picker-empty">
+            {loadingCatalog ? 'Loading full icon catalog...' : 'No matching Lucide icons'}
+          </div>
         ) : (
-          visibleIcons.map((item) => {
-            const isSelected = canonicalCurrent === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                role="option"
-                aria-selected={isSelected}
-                className={`icon-picker-cell ${isSelected ? 'is-selected' : ''}`}
-                title={item.label}
-                aria-label={item.label}
-                onClick={() => {
-                  active.onSelect(item.id);
-                  onClose();
-                }}
-              >
-                <PhIcon name={item.id} size={17} />
-              </button>
-            );
-          })
+          <>
+            {visibleIcons.map((item) => {
+              const isSelected = canonicalCurrent === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  className={`icon-picker-cell ${isSelected ? 'is-selected' : ''}`}
+                  title={item.label}
+                  aria-label={item.label}
+                  onClick={() => {
+                    active.onSelect(item.id);
+                    onClose();
+                  }}
+                >
+                  <PhIcon name={item.id} size={17} />
+                </button>
+              );
+            })}
+            {loadingCatalog && (
+              <div className="icon-picker-empty" style={{ gridColumn: '1 / -1', padding: '8px 0', fontSize: 11 }}>
+                Loading full icon catalog...
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>,
     document.body
   );
-}
+});

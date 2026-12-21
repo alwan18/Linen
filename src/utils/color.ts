@@ -36,27 +36,3 @@ export function bestPaletteDistance(colors: string[], targetHex: string): number
 }
 
 export const COLOR_MATCH_THRESHOLD = 145;
-
-// Curated monochrome-friendly vault palette quick swatches (derived from real asset spectrum)
-export const QUICK_COLOR_SWATCHES = [
-  { hex: '#0E0E10', label: 'Obsidian' },
-  { hex: '#88887E', label: 'Slate Gray' },
-  { hex: '#E7E2DD', label: 'Warm Chalk' },
-  { hex: '#6DB8DF', label: 'Cerulean' },
-  { hex: '#0E1D3E', label: 'Deep Cobalt' },
-  { hex: '#806A50', label: 'Warm Oak' },
-  { hex: '#015667', label: 'Teal' },
-  { hex: '#ABB9AD', label: 'Mineral Sage' },
-] as const;
-
-export const TAG_PASTEL_COUNT = 8;
-
-// Deterministic pastel palette slot per tag name so a tag keeps the same color everywhere
-export function getTagPastelClass(tag: string): string {
-  const key = tag.trim().toLowerCase();
-  let hash = 0;
-  for (let i = 0; i < key.length; i++) {
-    hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
-  }
-  return `tag-pastel-${hash % TAG_PASTEL_COUNT}`;
-}

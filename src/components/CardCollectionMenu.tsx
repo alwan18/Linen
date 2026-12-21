@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { PhIcon } from '../icons';
-import { resolveAssetSrc } from '../api/vault';
+import { resolveAssetPoster, resolveAssetSrc } from '../api/vault';
 import { AssetMedia } from './AssetMedia';
 import type { Asset, Collection } from '../types';
 
@@ -9,6 +9,7 @@ export interface CardCollectionMenuAnchor {
   asset: Asset;
   anchorRect: DOMRect;
   triggerEl?: HTMLElement | null;
+  isBatch?: boolean;
 }
 
 interface CardCollectionMenuProps {
@@ -60,9 +61,22 @@ export function CardCollectionMenu({
   const listRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const createInputRef = useRef<HTMLInputElement>(null);
+  const followRafRef = useRef<number | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const cancelFollowRaf = () => {
+    if (followRafRef.current !== null) {
+      cancelAnimationFrame(followRafRef.current);
+      followRafRef.current = null;
+    }
+  };
+
+  useEffect(() => () => cancelFollowRaf(), []);
 
   useEffect(() => {
     if (menu) {
+      cancelFollowRaf();
       setRetained(menu);
       setQuery('');
       setCreating(false);
@@ -71,6 +85,7 @@ export function CardCollectionMenu({
       const raf = requestAnimationFrame(() => setIsOpen(true));
       return () => cancelAnimationFrame(raf);
     }
+    cancelFollowRaf();
     setIsOpen(false);
     const timer = window.setTimeout(() => setRetained(null), 160);
     return () => window.clearTimeout(timer);
@@ -81,7 +96,9 @@ export function CardCollectionMenu({
 
   const asset = useMemo(() => {
     if (!activeMenu) return null;
-    return assets.find((a) => a.id === activeMenu.asset.id) || activeMenu.asset;
+    const live = assets.find((a) => a.id === activeMenu.asset.id);
+    if (!live) return activeMenu.asset;
+    return activeMenu.isBatch ? { ...live, folder: activeMenu.asset.folder } : live;
   }, [assets, activeMenu]);
 
   const coords = useMemo<MenuCoords | null>(() => {
@@ -114,9 +131,9 @@ export function CardCollectionMenu({
   }, [anchorRect]);
 
   useEffect(() => {
-    if (creating) {
-      requestAnimationFrame(() => createInputRef.current?.focus());
-    }
+    if (!creating) return;
+    const raf = requestAnimationFrame(() => createInputRef.current?.focus());
+    return () => cancelAnimationFrame(raf);
   }, [creating]);
 
   useEffect(() => {
@@ -127,7 +144,7 @@ export function CardCollectionMenu({
         return;
       }
       if (menuRef.current && target && !menuRef.current.contains(target)) {
-        onClose();
+        onCloseRef.current();
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -138,13 +155,13 @@ export function CardCollectionMenu({
           setCreating(false);
           setNewName('');
         } else {
-          onClose();
+          onCloseRef.current();
         }
       }
     };
     const onScroll = (e: Event) => {
       if (menuRef.current && menuRef.current.contains(e.target as Node)) return;
-      onClose();
+      onCloseRef.current();
     };
     window.addEventListener('mousedown', onMouseDown);
     window.addEventListener('keydown', onKeyDown, true);
@@ -154,12 +171,11 @@ export function CardCollectionMenu({
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('scroll', onScroll, true);
     };
-  }, [creating, menu, onClose]);
+  }, [creating, menu]);
 
   const liveAssets = useMemo(() => assets.filter((a) => !a.trashed), [assets]);
 
   const collectionRows = useMemo(() => {
-    const uncatItems = liveAssets.filter((a) => !a.folder);
     const ordered: Array<{
       id: string;
       name: string;
@@ -167,7 +183,6 @@ export function CardCollectionMenu({
       subtitle: string;
       thumb: Asset | null;
       icon: string;
-      isRound?: boolean;
     }> = [];
 
     const roots = collections
@@ -203,15 +218,6 @@ export function CardCollectionMenu({
       }
     }
 
-    ordered.push({
-      id: '__uncategorized__',
-      name: 'Uncategorized',
-      folderValue: '',
-      subtitle: `${uncatItems.length} ${uncatItems.length === 1 ? 'element' : 'elements'}`,
-      thumb: uncatItems[0] || null,
-      icon: 'folder-dashed',
-    });
-
     const q = query.trim().toLowerCase();
     if (!q) return ordered;
     return ordered.filter(
@@ -234,15 +240,16 @@ export function CardCollectionMenu({
   const handleRowEnter = (el: HTMLElement) => {
     const y = el.offsetTop;
     const h = el.offsetHeight;
-    setFollow((prev) => {
-      if (!prev.visible) {
-        requestAnimationFrame(() => {
-          setFollow((cur) => (cur.visible ? { ...cur, ready: true } : cur));
-        });
-        return { y, h, visible: true, ready: false };
-      }
-      return { y, h, visible: true, ready: true };
-    });
+    if (!follow.visible) {
+      cancelFollowRaf();
+      setFollow({ y, h, visible: true, ready: false });
+      followRafRef.current = requestAnimationFrame(() => {
+        followRafRef.current = null;
+        setFollow((cur) => (cur.visible ? { ...cur, ready: true } : cur));
+      });
+    } else {
+      setFollow({ y, h, visible: true, ready: true });
+    }
   };
 
   const commitCreate = async () => {
@@ -285,6 +292,7 @@ export function CardCollectionMenu({
           value={query}
           onChange={(e) => {
             setQuery(e.target.value);
+            cancelFollowRaf();
             setFollow((prev) => ({ ...prev, visible: false, ready: false }));
           }}
           placeholder="Search..."
@@ -312,7 +320,10 @@ export function CardCollectionMenu({
         role="listbox"
         aria-label="Collections"
         onScroll={updateScrollFade}
-        onMouseLeave={() => setFollow((prev) => ({ ...prev, visible: false, ready: false }))}
+        onMouseLeave={() => {
+          cancelFollowRaf();
+          setFollow((prev) => ({ ...prev, visible: false, ready: false }));
+        }}
       >
         <div
           className={`col-hover-follow ${follow.visible ? 'is-visible' : ''} ${follow.ready ? 'is-ready' : ''}`}
@@ -324,10 +335,16 @@ export function CardCollectionMenu({
         />
 
         {collectionRows.length === 0 ? (
-          <div className="cosmos-col-empty">No collections match &ldquo;{query}&rdquo;</div>
+          <div className="cosmos-col-empty">
+            {query.trim() ? (
+              <>No collections match &ldquo;{query}&rdquo;</>
+            ) : (
+              'No collections yet'
+            )}
+          </div>
         ) : (
           collectionRows.map((row, idx) => {
-            const isSelected = (asset.folder || '') === row.folderValue;
+            const isSelected = !activeMenu?.isBatch && (asset.folder || '') === row.folderValue;
             return (
               <button
                 key={row.id}
@@ -343,11 +360,11 @@ export function CardCollectionMenu({
                   onSelectCollection(asset, nextFolder);
                 }}
               >
-                <span className={`cosmos-col-thumb ${row.isRound ? 'is-round' : ''}`}>
+                <span className="cosmos-col-thumb">
                   {row.thumb ? (
                     <AssetMedia
                       src={resolveAssetSrc(row.thumb)}
-                      poster={row.thumb.posterUrl}
+                      poster={resolveAssetPoster(row.thumb)}
                       alt={row.name}
                       assetType={row.thumb.assetType}
                       mode="thumb"
