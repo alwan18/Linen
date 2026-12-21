@@ -1,6 +1,6 @@
-# Kestrel
+# Linen
 
-Personal macOS visual asset manager built with **Tauri v2**, **Rust**, **SQLite**, **React**, and **TypeScript**.
+Personal macOS visual asset vault built with **Tauri v2**, **Rust**, **SQLite**, **React**, and **TypeScript**.
 
 ## Features
 
@@ -13,8 +13,8 @@ Personal macOS visual asset manager built with **Tauri v2**, **Rust**, **SQLite*
 - **Monochrome Apple UI**:
   - Dark Mode and Light Mode (`T`), translucent glass surfaces, continuous sidebar highlight, and nested collections with a lazy Lucide icon picker.
   - **Centered Inline Expanding Search**: Live filtering across titles, tags, notes, source URLs, colors, and formats without leaving the canvas.
-  - **Inline Apple Sliders**: Smooth masonry density and corner radius controls with discrete `0, 4, 8, 16, 24` radius stops.
-  - **Framed Stage Lightbox**: Single-click any card for a shared-element thumbnail transition, keyboard navigation (`Space`, `Esc`, `←`, `→`), video playback with persisted poster thumbnails, and momentum drag-down to dismiss.
+  - **Continuous Squircle Corners**: Native `corner-shape: squircle` on supporting engines plus a `superellipse(2)` SVG fallback for macOS WKWebView versions before Safari 27.3.
+  - **Full-Viewport Lightbox**: Edge-to-edge distraction-free preview with zero overlay backdrop, keyboard navigation (`Space`, `Esc`, `←`, `→`), video playback with persisted poster thumbnails, related vault items below the stage, and a slide-over details drawer (`I`).
 
 ## Running Locally
 
@@ -45,9 +45,9 @@ Add the generated config from **Profile & settings -> AI & MCP -> Copy Config** 
 ```json
 {
   "mcpServers": {
-    "kestrel": {
-      "command": "/path/to/kestrel-app/src-tauri/target/release/kestrel-mcp",
-      "args": ["--vault", "/Users/you/Kestrel Vault"]
+    "linen": {
+      "command": "/path/to/Linen/src-tauri/target/release/kestrel-mcp",
+      "args": ["--vault", "/Users/you/Linen Vault"]
     }
   }
 }
@@ -62,10 +62,12 @@ Add the generated config from **Profile & settings -> AI & MCP -> Copy Config** 
 - `read_asset_file`: Returns metadata plus inline image (or video poster) data for vision models, or UTF-8 text for SVG/text files.
 
 ### Resources
-- `kestrel://vault/summary`
-- `kestrel://vault/collections`
-- `kestrel://asset/{id}`
-- `kestrel://asset/{id}/metadata`
+- `linen://vault/summary`
+- `linen://vault/collections`
+- `linen://asset/{id}`
+- `linen://asset/{id}/metadata`
+
+*(Legacy `kestrel://` URIs are also still accepted for backwards compatibility.)*
 
 ## Running Rust Checks and Tests
 
