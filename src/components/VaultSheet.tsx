@@ -248,12 +248,12 @@ export function VaultSheet({
           <div className="group-hairline" />
 
           <div className="profile-name-field">
-            <label htmlFor="kestrel-workspace-name" className="spec-key">
+            <label htmlFor="linen-workspace-name" className="spec-key">
               Workspace name
             </label>
             <div className="profile-name-input-row">
               <input
-                id="kestrel-workspace-name"
+                id="linen-workspace-name"
                 type="text"
                 className="profile-name-input"
                 value={nameDraft}

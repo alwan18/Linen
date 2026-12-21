@@ -8,8 +8,8 @@ Personal macOS visual asset vault built with **Tauri v2**, **Rust**, **SQLite**,
 - **Universal URL Capture (`src-tauri/src/ingest.rs`, `vite.config.ts`)**: Paste or import links from Pinterest, Cosmos, Savee, Designeer, Recent, Details.so, direct image/video URLs, and general web pages (OpenGraph, JSON-LD, inline HTML5 video, and hero image fallback) with SSRF protection, safe redirect validation, and real dimension and duration metadata extraction.
 - **Clipboard Paste & Local Import (`src-tauri/src/color.rs`)**: Import images (`.jpg`, `.png`, `.webp`, `.gif`), videos (`.mp4`, `.mov`, `.webm`), vectors (`.svg`), and design files (`.fig`, `.sketch`, `.paper`, `.pdf`) via `⌘O`, clipboard paste (preserving named filenames when present), the `+` button, or drag-and-drop. Automatically extracts image dimensions and a 6-swatch dominant color palette in Rust.
 - **Savee-Style Multi-Select**: Select multiple cards in the masonry grid for batch collection moves, tagging, trash, or multi-file reveal in Finder (`open -R`).
-- **Local Folder Vault**: Switch to any local vault folder with portable `kestrel-vault.json` manifest exports.
-- **Read-Only MCP Server (`kestrel-mcp`)**: Local `stdio` JSON-RPC 2.0 server letting AI tools (Antigravity, Claude Desktop, Cursor, Claude Code) read vault collections, metadata, colors, source URLs, SVG/text content, and actual image or video poster previews safely.
+- **Local Folder Vault**: Switch to any local vault folder with portable `linen-vault.json` manifest exports.
+- **Read-Only MCP Server (`linen-mcp`)**: Local `stdio` JSON-RPC 2.0 server letting AI tools (Antigravity, Claude Desktop, Cursor, Claude Code) read vault collections, metadata, colors, source URLs, SVG/text content, and actual image or video poster previews safely.
 - **Monochrome Apple UI**:
   - Dark Mode and Light Mode (`T`), translucent glass surfaces, continuous sidebar highlight, and nested collections with a lazy Lucide icon picker.
   - **Centered Inline Expanding Search**: Live filtering across titles, tags, notes, source URLs, colors, and formats without leaving the canvas.
@@ -34,7 +34,7 @@ npm run tauri build
 
 ## MCP Server (AI Access)
 
-Build the standalone read-only `kestrel-mcp` binary:
+Build the standalone read-only `linen-mcp` binary:
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -47,7 +47,7 @@ Add the generated config from **Profile & settings -> AI & MCP -> Copy Config** 
 {
   "mcpServers": {
     "linen": {
-      "command": "/path/to/Linen/src-tauri/target/release/kestrel-mcp",
+      "command": "/path/to/Linen/src-tauri/target/release/linen-mcp",
       "args": ["--vault", "/Users/you/Linen Vault"]
     }
   }
@@ -67,8 +67,6 @@ Add the generated config from **Profile & settings -> AI & MCP -> Copy Config** 
 - `linen://vault/collections`
 - `linen://asset/{id}`
 - `linen://asset/{id}/metadata`
-
-*(Legacy `kestrel://` URIs are also still accepted for backwards compatibility.)*
 
 ## Running Rust Checks and Tests
 

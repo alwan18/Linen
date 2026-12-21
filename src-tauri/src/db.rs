@@ -1295,7 +1295,7 @@ impl VaultDb {
     }
 
     pub fn write_sync_manifest_for_state(&self, state: &VaultState) -> std::result::Result<String, String> {
-        let manifest_path = self.vault_dir.join("kestrel-vault.json");
+        let manifest_path = self.vault_dir.join("linen-vault.json");
         let payload = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
         fs::write(&manifest_path, payload).map_err(|e| e.to_string())?;
         Ok(Local::now().format("%H:%M:%S").to_string())
@@ -1329,24 +1329,14 @@ fn capitalize_first(input: &str) -> String {
 
 pub fn default_vault_dir() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        for cfg_name in [".linen-vault-path", ".kestrel-vault-path"] {
-            let config_file = home.join(cfg_name);
-            if let Ok(saved) = fs::read_to_string(&config_file) {
-                let trimmed = saved.trim();
-                if !trimmed.is_empty() {
-                    return PathBuf::from(trimmed);
-                }
+        let config_file = home.join(".linen-vault-path");
+        if let Ok(saved) = fs::read_to_string(&config_file) {
+            let trimmed = saved.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
             }
         }
-        let linen_dir = home.join("Linen Vault");
-        if linen_dir.exists() {
-            return linen_dir;
-        }
-        let legacy_dir = home.join("Kestrel Vault");
-        if legacy_dir.exists() {
-            return legacy_dir;
-        }
-        return linen_dir;
+        return home.join("Linen Vault");
     }
     PathBuf::from("./Linen Vault")
 }
@@ -1365,7 +1355,7 @@ mod tests {
 
     #[test]
     fn seeds_and_persists_tags_and_updates() {
-        let tmp = env::temp_dir().join(format!("kestrel_test_{}", Uuid::new_v4()));
+        let tmp = env::temp_dir().join(format!("linen_test_{}", Uuid::new_v4()));
         let mut db = VaultDb::open(tmp.clone(), None).expect("open db");
         let empty = db.load_state().expect("load empty state");
         assert!(empty.assets.is_empty());
@@ -1465,14 +1455,14 @@ mod tests {
         assert_eq!(emptied, 1);
 
         db.write_sync_manifest().expect("write manifest");
-        assert!(tmp.join("kestrel-vault.json").exists());
+        assert!(tmp.join("linen-vault.json").exists());
 
         fs::remove_dir_all(tmp).ok();
     }
 
     #[test]
     fn persists_poster_deletes_seeded_files_and_does_not_reseed() {
-        let tmp = env::temp_dir().join(format!("kestrel_test_seed_{}", Uuid::new_v4()));
+        let tmp = env::temp_dir().join(format!("linen_test_seed_{}", Uuid::new_v4()));
         let mut db = VaultDb::open(tmp.clone(), None).expect("open db");
         assert!(db.load_state().expect("load initial").assets.is_empty());
         assert!(db.load_state().expect("load initial").collections.is_empty());

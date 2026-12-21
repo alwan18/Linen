@@ -34,23 +34,23 @@ impl McpServer {
                 .map_err(|e| format!("Failed to read Linen vault state: {e}"));
         }
 
-        let manifest_path = self.vault_dir.join("kestrel-vault.json");
+        let manifest_path = self.vault_dir.join("linen-vault.json");
         if manifest_path.exists() {
             let raw = fs::read_to_string(&manifest_path)
-                .map_err(|e| format!("Failed to read kestrel-vault.json: {e}"))?;
+                .map_err(|e| format!("Failed to read linen-vault.json: {e}"))?;
             let parsed: Value = serde_json::from_str(&raw)
-                .map_err(|e| format!("Failed to parse kestrel-vault.json: {e}"))?;
+                .map_err(|e| format!("Failed to parse linen-vault.json: {e}"))?;
             let assets: Vec<Asset> = serde_json::from_value(
                 parsed.get("assets").cloned().unwrap_or_else(|| json!([])),
             )
-            .map_err(|e| format!("Invalid assets in kestrel-vault.json: {e}"))?;
+            .map_err(|e| format!("Invalid assets in linen-vault.json: {e}"))?;
             let collections: Vec<Collection> = serde_json::from_value(
                 parsed
                     .get("collections")
                     .cloned()
                     .unwrap_or_else(|| json!([])),
             )
-            .map_err(|e| format!("Invalid collections in kestrel-vault.json: {e}"))?;
+            .map_err(|e| format!("Invalid collections in linen-vault.json: {e}"))?;
             let total_assets = assets.iter().filter(|a| !a.trashed).count();
             return Ok(VaultState {
                 assets,
@@ -260,7 +260,7 @@ impl McpServer {
 
     fn read_resource(&self, uri: &str) -> Result<Vec<Value>, String> {
         let state = self.load_vault_state()?;
-        if uri == "linen://vault/summary" || uri == "kestrel://vault/summary" {
+        if uri == "linen://vault/summary" {
             let text = serde_json::to_string_pretty(&build_vault_summary(&state))
                 .map_err(|e| e.to_string())?;
             return Ok(vec![json!({
@@ -269,7 +269,7 @@ impl McpServer {
                 "text": text
             })]);
         }
-        if uri == "linen://vault/collections" || uri == "kestrel://vault/collections" {
+        if uri == "linen://vault/collections" {
             let text = serde_json::to_string_pretty(&build_collections_list(&state))
                 .map_err(|e| e.to_string())?;
             return Ok(vec![json!({
@@ -279,10 +279,7 @@ impl McpServer {
             })]);
         }
 
-        if let Some(rest) = uri
-            .strip_prefix("linen://asset/")
-            .or_else(|| uri.strip_prefix("kestrel://asset/"))
-        {
+        if let Some(rest) = uri.strip_prefix("linen://asset/") {
             if let Some(id) = rest.strip_suffix("/metadata") {
                 let asset = find_asset(&state.assets, id)
                     .ok_or_else(|| format!("Asset not found: {id}"))?;
@@ -1137,7 +1134,7 @@ mod tests {
 
     #[test]
     fn mcp_initialize_tools_resources_and_image_read() {
-        let tmp = std::env::temp_dir().join(format!("kestrel_mcp_test_{}", uuid::Uuid::new_v4()));
+        let tmp = std::env::temp_dir().join(format!("linen_mcp_test_{}", uuid::Uuid::new_v4()));
         let mut db = VaultDb::open(tmp.clone(), None).unwrap();
         let png = tiny_png_bytes();
         let (asset, _) = db

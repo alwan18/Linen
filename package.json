@@ -1,5 +1,5 @@
 {
-  "name": "kestrel-app",
+  "name": "linen",
   "private": true,
   "version": "0.1.0",
   "description": "Linen: Personal macOS Visual Asset Vault (Rust + Tauri v2, Fluid Edition)",
@@ -9,7 +9,7 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "build:mcp": "cargo build --manifest-path src-tauri/Cargo.toml --release --bin kestrel-mcp"
+    "build:mcp": "cargo build --manifest-path src-tauri/Cargo.toml --release --bin linen-mcp"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",

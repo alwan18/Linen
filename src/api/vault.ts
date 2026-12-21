@@ -572,14 +572,14 @@ export const vaultApi = {
     }
     let savedIcons: Record<string, string> = {};
     try {
-      const raw = localStorage.getItem('kestrel-collection-icons');
+      const raw = localStorage.getItem('linen-collection-icons');
       if (raw) savedIcons = JSON.parse(raw) as Record<string, string>;
     } catch {
       // ignore storage errors
     }
     let savedTheme: 'dark' | 'light' = 'dark';
     try {
-      const rawMode = localStorage.getItem('kestrel-theme-mode');
+      const rawMode = localStorage.getItem('linen-theme-mode');
       if (rawMode === 'light' || rawMode === 'dark') {
         savedTheme = rawMode;
       } else {
@@ -812,10 +812,10 @@ export const vaultApi = {
       return invoke<Collection>('update_collection_icon', { id, icon });
     }
     try {
-      const raw = localStorage.getItem('kestrel-collection-icons');
+      const raw = localStorage.getItem('linen-collection-icons');
       const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
       map[id] = icon;
-      localStorage.setItem('kestrel-collection-icons', JSON.stringify(map));
+      localStorage.setItem('linen-collection-icons', JSON.stringify(map));
     } catch {
       // ignore storage errors
     }
@@ -909,7 +909,7 @@ export const vaultApi = {
       return invoke<McpConfigInfo>('get_mcp_config');
     }
     const binaryPath =
-      '/Users/alwanrosyadi/.gemini/antigravity/scratch/kestrel-app/src-tauri/target/release/kestrel-mcp';
+      '/Users/alwanrosyadi/.gemini/antigravity/scratch/kestrel-app/src-tauri/target/release/linen-mcp';
     const configJson = JSON.stringify(
       {
         mcpServers: {

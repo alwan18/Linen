@@ -110,7 +110,7 @@ function pascalToLabel(name: string): string {
     .trim();
 }
 
-// Explicit named icon subset for Kestrel chrome, default collections, and featured picker icons
+// Explicit named icon subset for Linen chrome, default collections, and featured picker icons
 const EAGER_ICONS: Record<string, LucideIcon> = {
   Aperture,
   Archive,
@@ -213,7 +213,7 @@ for (const [pascalName, iconComp] of Object.entries(EAGER_ICONS)) {
   LUCIDE_BY_KEBAB[pascalToKebab(pascalName)] = iconComp;
 }
 
-// Backwards-compatible aliases used across Kestrel UI & existing saved collections
+// Backwards-compatible aliases used across Linen UI & existing saved collections
 const LEGACY_ALIASES: Record<string, { icon: LucideIcon; filled?: boolean; canonicalId?: string }> = {
   plus: { icon: Plus, canonicalId: 'plus' },
   'sidebar-simple': { icon: PanelLeft, canonicalId: 'panel-left' },

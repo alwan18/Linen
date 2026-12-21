@@ -1,5 +1,5 @@
-use kestrel_app_lib::db::default_vault_dir;
-use kestrel_app_lib::mcp::run_stdio_server;
+use linen_app_lib::db::default_vault_dir;
+use linen_app_lib::mcp::run_stdio_server;
 use std::path::PathBuf;
 
 fn resolve_vault_dir_from_args() -> PathBuf {
@@ -19,7 +19,7 @@ fn resolve_vault_dir_from_args() -> PathBuf {
             }
         }
     }
-    if let Ok(env_dir) = std::env::var("KESTREL_VAULT_DIR") {
+    if let Ok(env_dir) = std::env::var("LINEN_VAULT_DIR") {
         let trimmed = env_dir.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
@@ -31,7 +31,7 @@ fn resolve_vault_dir_from_args() -> PathBuf {
 fn main() {
     let vault_dir = resolve_vault_dir_from_args();
     if let Err(err) = run_stdio_server(vault_dir) {
-        eprintln!("kestrel-mcp error: {err}");
+        eprintln!("linen-mcp error: {err}");
         std::process::exit(1);
     }
 }

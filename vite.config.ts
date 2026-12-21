@@ -1417,9 +1417,9 @@ async function resolveRemoteMedia(inputUrl: string) {
   throw new Error(`No image or video found at ${sourceSite}`);
 }
 
-function kestrelUrlResolverPlugin(): Plugin {
+function linenUrlResolverPlugin(): Plugin {
   return {
-    name: 'kestrel-url-resolver',
+    name: 'linen-url-resolver',
     configureServer(server) {
       server.middlewares.use('/api/resolve-url', async (req, res) => {
         try {
@@ -1557,10 +1557,10 @@ function createSeedAssetsMiddleware() {
   };
 }
 
-function kestrelSeedAssetsPlugin(): Plugin {
+function linenSeedAssetsPlugin(): Plugin {
   let outDir = path.resolve(__dirname, 'dist');
   return {
-    name: 'kestrel-seed-assets',
+    name: 'linen-seed-assets',
     configResolved(config) {
       outDir = path.resolve(config.root, config.build.outDir);
     },
@@ -1584,7 +1584,7 @@ function kestrelSeedAssetsPlugin(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), kestrelUrlResolverPlugin(), kestrelSeedAssetsPlugin()],
+  plugins: [react(), linenUrlResolverPlugin(), linenSeedAssetsPlugin()],
   clearScreen: false,
   server: {
     port: 1420,

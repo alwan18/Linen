@@ -1,22 +1,22 @@
 [package]
-name = "kestrel-app"
+name = "linen-app"
 version = "0.1.0"
 description = "Linen: Personal macOS Visual Asset Vault (Fluid Edition)"
 authors = ["Linen"]
 edition = "2021"
-default-run = "kestrel-app"
+default-run = "linen-app"
 
 [lib]
-name = "kestrel_app_lib"
+name = "linen_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [[bin]]
-name = "kestrel-app"
+name = "linen-app"
 path = "src/main.rs"
 
 [[bin]]
-name = "kestrel-mcp"
-path = "src/bin/kestrel_mcp.rs"
+name = "linen-mcp"
+path = "src/bin/linen_mcp.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

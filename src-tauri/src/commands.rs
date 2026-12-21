@@ -435,12 +435,12 @@ pub fn get_mcp_config(state: State<'_, AppState>) -> Result<McpConfigInfo, Strin
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("kestrel-mcp"));
+            candidates.push(dir.join("linen-mcp"));
         }
     }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    candidates.push(manifest_dir.join("target").join("release").join("kestrel-mcp"));
-    candidates.push(manifest_dir.join("target").join("debug").join("kestrel-mcp"));
+    candidates.push(manifest_dir.join("target").join("release").join("linen-mcp"));
+    candidates.push(manifest_dir.join("target").join("debug").join("linen-mcp"));
 
     let chosen = candidates
         .iter()
@@ -450,7 +450,7 @@ pub fn get_mcp_config(state: State<'_, AppState>) -> Result<McpConfigInfo, Strin
             manifest_dir
                 .join("target")
                 .join("release")
-                .join("kestrel-mcp")
+                .join("linen-mcp")
         });
     let binary_built = chosen.exists();
     let binary_path = chosen.to_string_lossy().to_string();

@@ -29,8 +29,8 @@ const SMART_VIEWS = [
   { id: 'Bookmarks', icon: 'heart' },
 ] as const;
 
-const ASSET_DRAG_MIME = 'application/x-kestrel-assets';
-const COLLECTION_DRAG_MIME = 'application/x-kestrel-collection';
+const ASSET_DRAG_MIME = 'application/x-linen-assets';
+const COLLECTION_DRAG_MIME = 'application/x-linen-collection';
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const GRID_SCALE_STOPS = [0, 4, 8, 16, 24] as const;
 
@@ -164,12 +164,12 @@ export default function App() {
   });
   const [profile, setProfile] = useState<WorkspaceProfile>(() => {
     try {
-      const raw = localStorage.getItem('kestrel-workspace-profile');
+      const raw = localStorage.getItem('linen-workspace-profile');
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<WorkspaceProfile>;
         const rawName = typeof parsed.workspaceName === 'string' ? parsed.workspaceName.trim() : '';
         return {
-          workspaceName: rawName && rawName !== 'Kestrel Vault' ? rawName : 'Linen Vault',
+          workspaceName: rawName || 'Linen Vault',
           avatarDataUrl: typeof parsed.avatarDataUrl === 'string' ? parsed.avatarDataUrl : null,
         };
       }
@@ -180,7 +180,7 @@ export default function App() {
   });
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     try {
-      const saved = localStorage.getItem('kestrel-theme-mode');
+      const saved = localStorage.getItem('linen-theme-mode');
       if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
     } catch {
       // ignore storage errors
@@ -189,7 +189,7 @@ export default function App() {
   });
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
-      const saved = localStorage.getItem('kestrel-theme-mode');
+      const saved = localStorage.getItem('linen-theme-mode');
       if (saved === 'light') return 'light';
       if (saved === 'dark') return 'dark';
       return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
@@ -214,7 +214,7 @@ export default function App() {
 
   const [gridGap, setGridGap] = useState<number>(() => {
     try {
-      const raw = localStorage.getItem('kestrel-grid-gap');
+      const raw = localStorage.getItem('linen-grid-gap');
       if (raw !== null && raw !== '') {
         const saved = Number(raw);
         if (Number.isFinite(saved)) return snapToGridScale(saved);
@@ -226,7 +226,7 @@ export default function App() {
   });
   const [cardRadius, setCardRadius] = useState<number>(() => {
     try {
-      const raw = localStorage.getItem('kestrel-card-radius');
+      const raw = localStorage.getItem('linen-card-radius');
       if (raw !== null && raw !== '') {
         const saved = Number(raw);
         if (Number.isFinite(saved)) return snapToGridScale(saved);
@@ -241,7 +241,7 @@ export default function App() {
     const snapped = snapToGridScale(next);
     setGridGap(snapped);
     try {
-      localStorage.setItem('kestrel-grid-gap', String(snapped));
+      localStorage.setItem('linen-grid-gap', String(snapped));
     } catch {
       // ignore
     }
@@ -251,7 +251,7 @@ export default function App() {
     const snapped = snapToGridScale(next);
     setCardRadius(snapped);
     try {
-      localStorage.setItem('kestrel-card-radius', String(snapped));
+      localStorage.setItem('linen-card-radius', String(snapped));
     } catch {
       // ignore
     }
@@ -262,7 +262,7 @@ export default function App() {
   const [lightboxInfoOpen, setLightboxInfoOpen] = useState(false);
   const [recentViewedIds, setRecentViewedIds] = useState<string[]>(() => {
     try {
-      const raw = localStorage.getItem('kestrel-recent-viewed');
+      const raw = localStorage.getItem('linen-recent-viewed');
       if (raw !== null) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) return parsed.filter((x): x is string => typeof x === 'string');
@@ -300,7 +300,7 @@ export default function App() {
   const [hoveredVideoCardId, setHoveredVideoCardId] = useState<string | null>(null);
   const [quickSaveFolder, setQuickSaveFolder] = useState<string>(() => {
     try {
-      const saved = localStorage.getItem('kestrel-quick-save-folder');
+      const saved = localStorage.getItem('linen-quick-save-folder');
       if (saved) return saved;
     } catch {
       // ignore storage errors
@@ -310,7 +310,7 @@ export default function App() {
   const updateQuickSaveFolder = useCallback((folder: string) => {
     setQuickSaveFolder(folder);
     try {
-      localStorage.setItem('kestrel-quick-save-folder', folder);
+      localStorage.setItem('linen-quick-save-folder', folder);
     } catch {
       // ignore storage errors
     }
@@ -446,7 +446,7 @@ export default function App() {
           if (prev && st.collections.some((c) => c.name === prev)) return prev;
           const fallback = st.collections[0]?.name || '';
           try {
-            localStorage.setItem('kestrel-quick-save-folder', fallback);
+            localStorage.setItem('linen-quick-save-folder', fallback);
           } catch {
             // ignore storage errors
           }
@@ -454,7 +454,7 @@ export default function App() {
         });
         const savedMode = (() => {
           try {
-            return localStorage.getItem('kestrel-theme-mode');
+            return localStorage.getItem('linen-theme-mode');
           } catch {
             return null;
           }
@@ -843,7 +843,7 @@ export default function App() {
       };
       setProfile(normalized);
       try {
-        localStorage.setItem('kestrel-workspace-profile', JSON.stringify(normalized));
+        localStorage.setItem('linen-workspace-profile', JSON.stringify(normalized));
       } catch {
         // ignore quota errors
       }
@@ -857,7 +857,7 @@ export default function App() {
   const handleSetThemeMode = useCallback((mode: ThemeMode) => {
     setThemeMode(mode);
     try {
-      localStorage.setItem('kestrel-theme-mode', mode);
+      localStorage.setItem('linen-theme-mode', mode);
     } catch {
       // ignore storage errors
     }
@@ -1527,7 +1527,7 @@ export default function App() {
     setRecentViewedIds((prev) => {
       const next = [selectedId, ...prev.filter((id) => id !== selectedId)].slice(0, 12);
       try {
-        localStorage.setItem('kestrel-recent-viewed', JSON.stringify(next));
+        localStorage.setItem('linen-recent-viewed', JSON.stringify(next));
       } catch {
         // ignore storage errors
       }
@@ -1538,7 +1538,7 @@ export default function App() {
   const handleClearRecentViewed = useCallback(() => {
     setRecentViewedIds([]);
     try {
-      localStorage.setItem('kestrel-recent-viewed', '[]');
+      localStorage.setItem('linen-recent-viewed', '[]');
     } catch {
       // ignore storage errors
     }
@@ -2213,8 +2213,8 @@ export default function App() {
   const trashedTotal = folderCounts.trashCount;
 
   return (
-    <div className={`kestrel-app ${inTauri ? 'is-tauri' : ''} ${isFullscreen ? 'is-fullscreen' : ''}`}>
-      <div className="kestrel-window" ref={windowRef}>
+    <div className={`linen-app ${inTauri ? 'is-tauri' : ''} ${isFullscreen ? 'is-fullscreen' : ''}`}>
+      <div className="linen-window" ref={windowRef}>
         {/* LEFT TRANSLUCENT SIDEBAR */}
         <aside className={`sidebar ${sidebarCollapsed ? 'is-collapsed' : ''}`} aria-label="Vault navigation" aria-hidden={sidebarCollapsed}>
           <div className="sidebar-inner">
@@ -3512,7 +3512,7 @@ export default function App() {
             scheduleToastDismiss(1200);
           }}
         >
-          <div className={`kestrel-toast ${toast.isError ? 'is-error' : ''}`}>
+          <div className={`linen-toast ${toast.isError ? 'is-error' : ''}`}>
             <PhIcon name={toast.icon} size={13} />
             <span>{toast.msg}</span>
             {toast.undo && (

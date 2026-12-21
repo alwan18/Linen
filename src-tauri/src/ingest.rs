@@ -288,8 +288,8 @@ fn fetch_html(url: &str) -> Result<(String, String, String), String> {
     if !is_safe_public_http_url(url) {
         return Err("Only public http(s) URLs are supported".into());
     }
-    let marker_url = "\n__KESTREL_FINAL_URL__:";
-    let marker_ct = "\n__KESTREL_CT__:";
+    let marker_url = "\n__LINEN_FINAL_URL__:";
+    let marker_ct = "\n__LINEN_CT__:";
     let out = Command::new("/usr/bin/curl")
         .args([
             "-sSL",

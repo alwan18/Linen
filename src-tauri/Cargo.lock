@@ -1707,22 +1707,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kestrel-app"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "image",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "uuid",
-]
-
-[[package]]
 name = "keyboard-types"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1795,6 +1779,22 @@ dependencies = [
  "cc",
  "pkg-config",
  "vcpkg",
+]
+
+[[package]]
+name = "linen-app"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "image",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "uuid",
 ]
 
 [[package]]
