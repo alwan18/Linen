@@ -13,6 +13,7 @@ Personal macOS visual asset vault built with **Tauri v2**, **Rust**, **SQLite**,
 - **Monochrome Apple UI**:
   - Dark Mode and Light Mode (`T`), translucent glass surfaces, continuous sidebar highlight, and nested collections with a lazy Lucide icon picker.
   - **Centered Inline Expanding Search**: Live filtering across titles, tags, notes, source URLs, colors, and formats without leaving the canvas.
+  - **Inline Apple Sliders**: Smooth masonry density, padding, and corner radius controls with discrete `0, 4, 8, 16, 24` stops.
   - **Continuous Squircle Corners**: Native `corner-shape: squircle` on supporting engines plus a `superellipse(2)` SVG fallback for macOS WKWebView versions before Safari 27.3.
   - **Full-Viewport Lightbox**: Edge-to-edge distraction-free preview with zero overlay backdrop, keyboard navigation (`Space`, `Esc`, `←`, `→`), video playback with persisted poster thumbnails, related vault items below the stage, and a slide-over details drawer (`I`).
 
