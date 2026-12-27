@@ -1,6 +1,19 @@
 # Linen
 
-Personal macOS visual asset vault built with **Tauri v2**, **Rust**, **SQLite**, **React**, and **TypeScript**.
+Personal, open-source macOS visual asset vault built with **Tauri v2**, **Rust**, **SQLite**, **React**, and **TypeScript**.
+
+Linen is free and open source. Anyone can download, use, modify, and fork this repository for free.
+
+## Open Source
+
+- **Download & Use for Free:** Clone the repository and build the native macOS `.app` or `.dmg` directly from source using the steps below.
+- **Fork & Customize:** Fork [alwan18/Linen](https://github.com/alwan18/Linen) on GitHub to adapt features, themes, or workflows for your own needs.
+- **Contribute:** Issues, bug reports, and pull requests are welcome.
+
+```bash
+git clone https://github.com/alwan18/Linen.git
+cd Linen
+```
 
 ## Features
 
