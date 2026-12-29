@@ -46,12 +46,15 @@ impl VaultDb {
     }
 
     pub fn open(vault_dir: PathBuf, seed_dir: Option<PathBuf>) -> Result<Self> {
-        fs::create_dir_all(vault_dir.join("assets")).ok();
+        fs::create_dir_all(vault_dir.join("assets"))
+            .map_err(|_| rusqlite::Error::InvalidPath(vault_dir.join("assets")))?;
         let db_path = vault_dir.join("vault.db");
         let conn = Connection::open(db_path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS assets (
@@ -134,7 +137,130 @@ impl VaultDb {
             self.conn
                 .execute("ALTER TABLE assets ADD COLUMN poster_url TEXT", [])?;
         }
+        self.migrate_paths_to_relative()?;
         Ok(())
+    }
+
+    /// Convert legacy absolute asset/poster paths inside the vault to portable
+    /// vault-relative POSIX paths (`assets/<filename>`).
+    fn migrate_paths_to_relative(&mut self) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, file_path, poster_url FROM assets")?;
+        let rows: Vec<(String, String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>>>()?;
+        drop(stmt);
+
+        let mut updates: Vec<(String, String, Option<String>)> = Vec::new();
+        for (id, file_path, poster_url) in rows {
+            let new_fp = self.normalize_to_vault_relative(&file_path);
+            let new_poster = poster_url
+                .as_deref()
+                .map(|p| self.normalize_to_vault_relative(p));
+            if new_fp != file_path || new_poster != poster_url {
+                updates.push((id, new_fp, new_poster));
+            }
+        }
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        for (id, fp, poster) in updates {
+            tx.execute(
+                "UPDATE assets SET file_path = ?1, poster_url = ?2 WHERE id = ?3",
+                params![fp, poster, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn normalize_to_vault_relative(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("data:")
+            || lower.starts_with("blob:")
+            || lower.starts_with("/seed-assets/")
+        {
+            return trimmed.to_string();
+        }
+        let path = Path::new(trimmed);
+        if !path.is_absolute() {
+            return trimmed.replace('\\', "/");
+        }
+        if let Ok(rel) = path.strip_prefix(&self.vault_dir) {
+            return rel.to_string_lossy().replace('\\', "/");
+        }
+        // Handle vaults that were moved or renamed: if the filename lives in vault_dir/assets,
+        // rewrite to portable `assets/<filename>`.
+        if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+            let candidate = self.vault_dir.join("assets").join(fname);
+            if candidate.exists() {
+                return format!("assets/{fname}");
+            }
+        }
+        trimmed.to_string()
+    }
+
+    pub fn resolve_vault_path(&self, raw: &str) -> PathBuf {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return PathBuf::new();
+        }
+        let path = PathBuf::from(trimmed);
+        if !path.is_absolute() {
+            return self.vault_dir.join(&path);
+        }
+        if path.exists() {
+            return path;
+        }
+        if let Some(fname) = path.file_name() {
+            let relocated = self.vault_dir.join("assets").join(fname);
+            if relocated.exists() {
+                return relocated;
+            }
+        }
+        path
+    }
+
+    pub fn resolve_vault_path_string(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("data:")
+            || lower.starts_with("blob:")
+            || lower.starts_with("/seed-assets/")
+        {
+            return trimmed.to_string();
+        }
+        self.resolve_vault_path(trimmed).to_string_lossy().to_string()
+    }
+
+    pub fn resolve_vault_asset_strict(&self, raw: &str) -> std::result::Result<PathBuf, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Asset has no local file path".to_string());
+        }
+        let assets_dir = self.vault_dir.join("assets");
+        let assets_canon = fs::canonicalize(&assets_dir)
+            .map_err(|e| format!("Vault assets directory unavailable: {e}"))?;
+        let candidate = self.resolve_vault_path(trimmed);
+        let file_canon = fs::canonicalize(&candidate)
+            .map_err(|e| format!("Asset file not found on disk: {e}"))?;
+        if !file_canon.starts_with(&assets_canon) || !file_canon.is_file() {
+            return Err("Access denied: file is outside the active Linen vault assets directory".to_string());
+        }
+        Ok(file_canon)
     }
 
     fn seed_defaults_if_empty(&mut self) -> Result<()> {
@@ -617,13 +743,15 @@ impl VaultDb {
         let asset_rows = stmt.query_map([], |row| {
             let colors_json: String = row.get(17)?;
             let colors: Vec<String> = serde_json::from_str(&colors_json).unwrap_or_default();
+            let raw_file_path: String = row.get(3)?;
+            let raw_poster_url: Option<String> = row.get(5)?;
             Ok(Asset {
                 id: row.get(0)?,
                 title: row.get(1)?,
                 filename: row.get(2)?,
-                file_path: row.get(3)?,
+                file_path: self.resolve_vault_path_string(&raw_file_path),
                 seed_url: row.get(4)?,
-                poster_url: row.get(5)?,
+                poster_url: raw_poster_url.map(|p| self.resolve_vault_path_string(&p)),
                 notes: row.get(6)?,
                 url: row.get(7)?,
                 dimensions: row.get(8)?,
@@ -705,6 +833,7 @@ impl VaultDb {
                 total_assets,
             },
             theme,
+            recovery_notice: None,
         })
     }
 
@@ -803,13 +932,14 @@ impl VaultDb {
             .map_err(|e| format!("Failed saving asset into vault: {e}"))?;
 
         let mut persisted_poster_path: Option<PathBuf> = None;
-        let mut poster_url: Option<String> = None;
+        let mut poster_url_rel: Option<String> = None;
         let mut analysis = if let Some(pbytes) = req.poster_bytes {
             let p_ext = detect_image_ext(pbytes);
-            let poster_path = assets_dir.join(format!("{}_poster.{}", id, p_ext));
+            let poster_filename = format!("{}_poster.{}", id, p_ext);
+            let poster_path = assets_dir.join(&poster_filename);
             if fs::write(&poster_path, pbytes).is_ok() {
                 let a = analyze_image_file(&poster_path, &p_ext.to_ascii_uppercase());
-                poster_url = Some(poster_path.to_string_lossy().to_string());
+                poster_url_rel = Some(format!("assets/{poster_filename}"));
                 persisted_poster_path = Some(poster_path);
                 a
             } else {
@@ -852,7 +982,11 @@ impl VaultDb {
         let size_label = format_bytes(size_bytes);
         let colors_json =
             serde_json::to_string(&analysis.colors).unwrap_or_else(|_| "[]".into());
-        let file_path_str = dest_path.to_string_lossy().to_string();
+        let file_path_rel = format!("assets/{stored_name}");
+        let file_path_abs = dest_path.to_string_lossy().to_string();
+        let poster_url_abs = persisted_poster_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string());
         let min_sort: i32 = self
             .conn
             .query_row("SELECT COALESCE(MIN(sort_index), 0) - 1 FROM assets", [], |r| r.get(0))
@@ -887,8 +1021,8 @@ impl VaultDb {
                     id,
                     title,
                     safe_name,
-                    file_path_str,
-                    poster_url,
+                    file_path_rel,
+                    poster_url_rel,
                     notes,
                     url_str,
                     analysis.dimensions,
@@ -943,9 +1077,9 @@ impl VaultDb {
                 id,
                 title,
                 filename: safe_name,
-                file_path: file_path_str,
+                file_path: file_path_abs,
                 seed_url: None,
-                poster_url,
+                poster_url: poster_url_abs,
                 notes,
                 url: url_str,
                 dimensions: analysis.dimensions,
@@ -1224,15 +1358,8 @@ impl VaultDb {
         if raw_path.is_empty() {
             return;
         }
-        let assets_dir = self.vault_dir.join("assets");
-        let target = PathBuf::from(raw_path);
-        if !target.exists() {
-            return;
-        }
-        if let (Ok(canon_dir), Ok(canon_file)) = (assets_dir.canonicalize(), target.canonicalize()) {
-            if canon_file.starts_with(&canon_dir) && canon_file.is_file() {
-                fs::remove_file(canon_file).ok();
-            }
+        if let Ok(canon_file) = self.resolve_vault_asset_strict(raw_path) {
+            fs::remove_file(canon_file).ok();
         }
     }
 
@@ -1245,14 +1372,18 @@ impl VaultDb {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .ok();
-        if let Some((file_path, poster_url)) = paths {
-            self.remove_file_if_in_vault_assets(&file_path);
-            if let Some(poster) = poster_url {
-                self.remove_file_if_in_vault_assets(&poster);
+        // Delete from SQLite first so a DB failure never leaves a ghost row with lost files.
+        let deleted = self
+            .conn
+            .execute("DELETE FROM assets WHERE id = ?1", params![asset_id])?;
+        if deleted > 0 {
+            if let Some((file_path, poster_url)) = paths {
+                self.remove_file_if_in_vault_assets(&file_path);
+                if let Some(poster) = poster_url {
+                    self.remove_file_if_in_vault_assets(&poster);
+                }
             }
         }
-        self.conn
-            .execute("DELETE FROM assets WHERE id = ?1", params![asset_id])?;
         Ok(())
     }
 
@@ -1265,13 +1396,15 @@ impl VaultDb {
             .collect::<Result<Vec<_>>>()?;
         drop(stmt);
 
-        for (file_path, poster_url) in &rows {
-            self.remove_file_if_in_vault_assets(file_path);
-            if let Some(poster) = poster_url {
-                self.remove_file_if_in_vault_assets(poster);
+        let deleted = self.conn.execute("DELETE FROM assets WHERE trashed = 1", [])?;
+        if deleted > 0 {
+            for (file_path, poster_url) in &rows {
+                self.remove_file_if_in_vault_assets(file_path);
+                if let Some(poster) = poster_url {
+                    self.remove_file_if_in_vault_assets(poster);
+                }
             }
         }
-        let deleted = self.conn.execute("DELETE FROM assets WHERE trashed = 1", [])?;
         Ok(deleted)
     }
 
@@ -1284,20 +1417,34 @@ impl VaultDb {
     }
 
     pub fn get_asset_path(&self, asset_id: &str) -> Option<PathBuf> {
-        self.conn
+        let raw: String = self
+            .conn
             .query_row(
                 "SELECT file_path FROM assets WHERE id = ?1",
                 params![asset_id],
-                |r| r.get::<_, String>(0),
+                |r| r.get(0),
             )
-            .ok()
-            .map(PathBuf::from)
+            .ok()?;
+        self.resolve_vault_asset_strict(&raw).ok()
     }
 
     pub fn write_sync_manifest_for_state(&self, state: &VaultState) -> std::result::Result<String, String> {
+        let mut portable = state.clone();
+        portable.recovery_notice = None;
+        for asset in &mut portable.assets {
+            asset.file_path = self.normalize_to_vault_relative(&asset.file_path);
+            if let Some(poster) = &asset.poster_url {
+                asset.poster_url = Some(self.normalize_to_vault_relative(poster));
+            }
+        }
         let manifest_path = self.vault_dir.join("linen-vault.json");
-        let payload = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
-        fs::write(&manifest_path, payload).map_err(|e| e.to_string())?;
+        let tmp_path = self.vault_dir.join(".linen-vault.json.tmp");
+        let payload = serde_json::to_string_pretty(&portable).map_err(|e| e.to_string())?;
+        fs::write(&tmp_path, payload).map_err(|e| e.to_string())?;
+        fs::rename(&tmp_path, &manifest_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            e.to_string()
+        })?;
         Ok(Local::now().format("%H:%M:%S").to_string())
     }
 
@@ -1325,6 +1472,13 @@ fn capitalize_first(input: &str) -> String {
         None => "Untitled".into(),
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
     }
+}
+
+pub fn default_fallback_vault_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        return home.join("Linen Vault");
+    }
+    PathBuf::from("./Linen Vault")
 }
 
 pub fn default_vault_dir() -> PathBuf {
@@ -1531,5 +1685,60 @@ mod tests {
         assert!(reopened.load_state().expect("load reopened").assets.is_empty());
 
         fs::remove_dir_all(tmp).ok();
+    }
+
+    #[test]
+    fn stores_relative_paths_and_survives_vault_relocation() {
+        let orig = env::temp_dir().join(format!("linen_reloc_orig_{}", Uuid::new_v4()));
+        let moved = env::temp_dir().join(format!("linen_reloc_moved_{}", Uuid::new_v4()));
+        let mut db = VaultDb::open(orig.clone(), None).expect("open orig");
+        let (asset, dup) = db
+            .import_bytes(ImportBytesRequest {
+                bytes: b"portable-asset-bytes",
+                orig_name: "sample.png",
+                ext_upper: "PNG",
+                custom_title: Some("Portable"),
+                custom_notes: None,
+                source_url: None,
+                poster_bytes: None,
+                folder: "",
+                extra_tags: &[],
+                width_hint: Some(100),
+                height_hint: Some(100),
+                duration_hint: None,
+            })
+            .expect("import");
+        assert!(!dup);
+
+        // SQLite must persist a vault-relative path (`assets/...`)
+        let stored: String = db
+            .conn
+            .query_row(
+                "SELECT file_path FROM assets WHERE id = ?1",
+                params![asset.id],
+                |r| r.get(0),
+            )
+            .expect("select file_path");
+        assert!(stored.starts_with("assets/"), "expected relative path, got: {stored}");
+
+        // Manifest must also persist vault-relative paths
+        db.write_sync_manifest().expect("write manifest");
+        let manifest = fs::read_to_string(orig.join("linen-vault.json")).expect("read manifest");
+        assert!(manifest.contains(&stored));
+        assert!(!manifest.contains(&orig.join("assets").to_string_lossy().to_string()));
+        drop(db);
+
+        // Move the entire vault folder to a brand-new location
+        fs::rename(&orig, &moved).expect("rename vault dir");
+
+        let reopened = VaultDb::open(moved.clone(), None).expect("open moved vault");
+        let state = reopened.load_state().expect("load moved state");
+        assert_eq!(state.assets.len(), 1);
+        let resolved = PathBuf::from(&state.assets[0].file_path);
+        assert!(resolved.starts_with(moved.join("assets")));
+        assert!(resolved.exists());
+        assert!(reopened.get_asset_path(&asset.id).is_some());
+
+        fs::remove_dir_all(moved).ok();
     }
 }

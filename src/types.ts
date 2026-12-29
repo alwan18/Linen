@@ -44,6 +44,7 @@ export interface VaultState {
   collections: Collection[];
   sync: SyncInfo;
   theme: 'dark' | 'light';
+  recoveryNotice?: string | null;
 }
 
 export interface McpConfigInfo {
@@ -51,6 +52,7 @@ export interface McpConfigInfo {
   vaultPath: string;
   configJson: string;
   binaryBuilt: boolean;
+  warning?: string | null;
 }
 
 export interface AssetUpdatePayload {

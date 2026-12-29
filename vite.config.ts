@@ -1,12 +1,9 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import dns from 'node:dns/promises';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SEED_ASSETS_SRC = path.resolve(__dirname, 'src-tauri/resources/seed-assets');
 const MAX_PROXY_BYTES = 50 * 1024 * 1024;
+const MAX_HTML_BYTES = 4 * 1024 * 1024;
 const MAX_REDIRECT_HOPS = 5;
 
 const host = process.env.TAURI_DEV_HOST;
@@ -26,6 +23,8 @@ function isDisallowedIpv4(host: string): boolean {
   if (a === 169 && b === 254) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true;
   return false;
 }
 
@@ -34,12 +33,10 @@ function isDisallowedIpv6(rawHost: string): boolean {
   if (h === '::1' || h === '::' || h === '0:0:0:0:0:0:0:1' || h === '0:0:0:0:0:0:0:0') {
     return true;
   }
-  // IPv4-mapped IPv6 dotted form: ::ffff:127.0.0.1
   const mappedDotted = h.match(/^(?:::ffff:|0:0:0:0:0:ffff:)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
   if (mappedDotted) {
     return isDisallowedIpv4(mappedDotted[1]);
   }
-  // IPv4-mapped IPv6 hex form (Node WHATWG URL normalizes ::ffff:127.0.0.1 to ::ffff:7f00:1)
   const mappedHex = h.match(/^(?:::ffff:|0:0:0:0:0:ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
   if (mappedHex) {
     const hi = parseInt(mappedHex[1], 16);
@@ -47,12 +44,12 @@ function isDisallowedIpv6(rawHost: string): boolean {
     const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
     return isDisallowedIpv4(ipv4);
   }
-  // ULA fc00::/7
-  if (/^f[cd][0-9a-f]{0,2}:/.test(h)) {
+  // ULA fc00::/7, link-local fe80::/10, site-local fec0::/10, multicast ff00::/8
+  if (/^f[cd][0-9a-f]{0,2}:/.test(h) || /^fe[89abcdef][0-9a-f]:/.test(h) || /^fe80:/.test(h) || /^ff[0-9a-f]{2}:/.test(h)) {
     return true;
   }
-  // Link-local fe80::/10
-  if (/^fe[89ab][0-9a-f]:/.test(h) || /^fe80:/.test(h)) {
+  // NAT64 64:ff9b::/96, 6to4 2002::/16, Teredo 2001:0::/32
+  if (/^64:ff9b::/.test(h) || /^2002:/.test(h) || /^2001:0{1,4}:/.test(h)) {
     return true;
   }
   return false;
@@ -62,12 +59,27 @@ function isSafePublicHttpUrl(raw: string): boolean {
   try {
     const parsed = new URL(raw);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
     const h = parsed.hostname.toLowerCase().replace(/\.$/, '');
-    if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) {
+    if (
+      !h ||
+      h === 'localhost' ||
+      h.endsWith('.localhost') ||
+      h.endsWith('.local') ||
+      h.endsWith('.internal') ||
+      h.endsWith('.home.arpa')
+    ) {
       return false;
     }
     if (h.includes(':') || (h.startsWith('[') && h.endsWith(']'))) {
       return !isDisallowedIpv6(h);
+    }
+    const labels = h.split('.');
+    if (labels.every((l) => /^(?:0x[0-9a-f]+|\d+)$/i.test(l))) {
+      if (labels.length !== 4 || labels.some((l) => (l.length > 1 && l.startsWith('0')) || l.startsWith('0x'))) {
+        return false;
+      }
+      return !isDisallowedIpv4(h);
     }
     if (isDisallowedIpv4(h)) {
       return false;
@@ -76,6 +88,52 @@ function isSafePublicHttpUrl(raw: string): boolean {
   } catch {
     return false;
   }
+}
+
+async function assertSafePublicUrl(raw: string): Promise<void> {
+  if (!isSafePublicHttpUrl(raw)) {
+    throw new Error('Blocked unsafe or non-public URL');
+  }
+  const parsed = new URL(raw);
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  const records = await dns.lookup(host, { all: true }).catch(() => null);
+  if (!records || records.length === 0) {
+    throw new Error('DNS resolution failed');
+  }
+  for (const rec of records) {
+    if (rec.family === 4 ? isDisallowedIpv4(rec.address) : isDisallowedIpv6(rec.address)) {
+      throw new Error('Blocked URL resolving to a private or non-public address');
+    }
+  }
+}
+
+async function readTextCapped(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      if (total + value.byteLength > maxBytes) {
+        const remaining = maxBytes - total;
+        if (remaining > 0) chunks.push(value.subarray(0, remaining));
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
+}
+
+function isAllowedProxyContentType(raw: string | null): boolean {
+  if (!raw) return false;
+  const ct = raw.split(';')[0].trim().toLowerCase();
+  if (ct === 'image/svg+xml') return false;
+  return ct.startsWith('image/') || ct.startsWith('video/') || ct === 'application/octet-stream';
 }
 
 async function safeFetch(
@@ -88,9 +146,7 @@ async function safeFetch(
   let body = init.body;
 
   for (let hop = 0; hop <= maxHops; hop++) {
-    if (!isSafePublicHttpUrl(currentUrl)) {
-      throw new Error('Blocked unsafe or non-public URL');
-    }
+    await assertSafePublicUrl(currentUrl);
     const res = await fetch(currentUrl, {
       ...init,
       method,
@@ -112,9 +168,7 @@ async function safeFetch(
       throw new Error('Redirect response missing Location header');
     }
     const nextUrl = new URL(location, currentUrl).toString();
-    if (!isSafePublicHttpUrl(nextUrl)) {
-      throw new Error('Blocked redirect to unsafe or non-public URL');
-    }
+    await assertSafePublicUrl(nextUrl);
     if (
       res.status === 303 ||
       ((res.status === 301 || res.status === 302) && method !== 'GET' && method !== 'HEAD')
@@ -812,7 +866,7 @@ async function resolveRemoteMedia(inputUrl: string) {
     };
   }
 
-  const html = (await pageRes.text()).slice(0, 4_000_000);
+  const html = await readTextCapped(pageRes, MAX_HTML_BYTES);
   const lowerUrl = finalUrl.toLowerCase();
   const sourceSite = detectSite(finalUrl);
   const pageTitle =
@@ -1465,6 +1519,14 @@ function linenUrlResolverPlugin(): Plugin {
             MAX_REDIRECT_HOPS
           );
 
+          const upstreamCt = upstream.headers.get('content-type');
+          if (!isAllowedProxyContentType(upstreamCt)) {
+            await upstream.body?.cancel().catch(() => {});
+            res.statusCode = 415;
+            res.end('Unsupported media type');
+            return;
+          }
+
           const contentLength = Number(upstream.headers.get('content-length') || '0');
           if (Number.isFinite(contentLength) && contentLength > MAX_PROXY_BYTES) {
             await upstream.body?.cancel().catch(() => {});
@@ -1500,6 +1562,8 @@ function linenUrlResolverPlugin(): Plugin {
             const v = upstream.headers.get(h);
             if (v) res.setHeader(h, v);
           }
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
           const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
           if (isAllowedLocalOrigin(origin)) {
             res.setHeader('Access-Control-Allow-Origin', origin!);
@@ -1516,75 +1580,8 @@ function linenUrlResolverPlugin(): Plugin {
   };
 }
 
-function getMimeType(filePath: string): string {
-  const ext = path.extname(filePath).toLowerCase();
-  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
-  if (ext === '.png') return 'image/png';
-  if (ext === '.webp') return 'image/webp';
-  if (ext === '.gif') return 'image/gif';
-  if (ext === '.svg') return 'image/svg+xml';
-  if (ext === '.mp4') return 'video/mp4';
-  if (ext === '.webm') return 'video/webm';
-  return 'application/octet-stream';
-}
-
-function createSeedAssetsMiddleware() {
-  return (req: { url?: string }, res: { statusCode: number; setHeader: (k: string, v: string) => void; end: (chunk?: unknown) => void }, next: () => void) => {
-    const reqPath = (req.url || '').split('?')[0];
-    if (!reqPath.startsWith('/seed-assets/')) {
-      next();
-      return;
-    }
-    const relName = reqPath.slice('/seed-assets/'.length);
-    let decoded = relName;
-    try {
-      decoded = decodeURIComponent(relName);
-    } catch {
-      res.statusCode = 400;
-      res.end('Bad request');
-      return;
-    }
-    const resolved = path.resolve(SEED_ASSETS_SRC, decoded);
-    if (!resolved.startsWith(SEED_ASSETS_SRC + path.sep) || !fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
-      res.statusCode = 404;
-      res.end('Not found');
-      return;
-    }
-    res.statusCode = 200;
-    res.setHeader('Content-Type', getMimeType(resolved));
-    res.setHeader('Cache-Control', 'public, max-age=3600');
-    fs.createReadStream(resolved).pipe(res as unknown as NodeJS.WritableStream);
-  };
-}
-
-function linenSeedAssetsPlugin(): Plugin {
-  let outDir = path.resolve(__dirname, 'dist');
-  return {
-    name: 'linen-seed-assets',
-    configResolved(config) {
-      outDir = path.resolve(config.root, config.build.outDir);
-    },
-    configureServer(server) {
-      server.middlewares.use(createSeedAssetsMiddleware());
-    },
-    configurePreviewServer(server) {
-      server.middlewares.use(createSeedAssetsMiddleware());
-    },
-    closeBundle() {
-      if (!fs.existsSync(SEED_ASSETS_SRC)) return;
-      const destDir = path.join(outDir, 'seed-assets');
-      fs.mkdirSync(destDir, { recursive: true });
-      for (const entry of fs.readdirSync(SEED_ASSETS_SRC, { withFileTypes: true })) {
-        if (entry.isFile()) {
-          fs.copyFileSync(path.join(SEED_ASSETS_SRC, entry.name), path.join(destDir, entry.name));
-        }
-      }
-    },
-  };
-}
-
 export default defineConfig({
-  plugins: [react(), linenUrlResolverPlugin(), linenSeedAssetsPlugin()],
+  plugins: [react(), linenUrlResolverPlugin()],
   clearScreen: false,
   server: {
     port: 1420,

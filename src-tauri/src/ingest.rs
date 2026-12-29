@@ -1,5 +1,8 @@
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::path::PathBuf;
 use std::process::Command;
+use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub struct ResolvedMedia {
@@ -17,6 +20,7 @@ pub struct ResolvedMedia {
 }
 
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+const MAX_REDIRECT_HOPS: usize = 5;
 
 fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
@@ -24,72 +28,317 @@ fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_documentation()
         || (o[0] == 100 && (64..=127).contains(&o[1]))
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || o[0] >= 240
 }
 
 fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
-    if ip.is_loopback() || ip.is_unspecified() {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return true;
     }
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_disallowed_ipv4(v4);
     }
-    let seg0 = ip.segments()[0];
+    #[allow(deprecated)]
+    if let Some(v4) = ip.to_ipv4() {
+        return is_disallowed_ipv4(v4);
+    }
+    let segs = ip.segments();
+    let seg0 = segs[0];
     // ULA fc00::/7
     if (seg0 & 0xfe00) == 0xfc00 {
         return true;
     }
-    // Link-local fe80::/10
-    if (seg0 & 0xffc0) == 0xfe80 {
+    // Link-local fe80::/10 and site-local fec0::/10
+    if (seg0 & 0xffc0) == 0xfe80 || (seg0 & 0xffc0) == 0xfec0 {
+        return true;
+    }
+    // NAT64 well-known prefix 64:ff9b::/96
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
+        return true;
+    }
+    // 6to4 2002::/16 (embeds arbitrary IPv4) and Teredo 2001:0000::/32
+    if segs[0] == 0x2002 || (segs[0] == 0x2001 && segs[1] == 0x0000) {
         return true;
     }
     false
 }
 
-pub fn is_safe_public_http_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let after_scheme = if lower.starts_with("https://") {
-        &trimmed[8..]
-    } else if lower.starts_with("http://") {
-        &trimmed[7..]
-    } else {
+fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_disallowed_ipv4(v4),
+        IpAddr::V6(v6) => is_disallowed_ipv6(v6),
+    }
+}
+
+fn is_numeric_ipv4_label(label: &str) -> bool {
+    if label.is_empty() {
         return false;
+    }
+    if let Some(hex) = label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+        !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit())
+    } else {
+        label.chars().all(|c| c.is_ascii_digit())
+    }
+}
+
+fn parse_http_host_and_port(raw: &str) -> Option<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (after_scheme, default_port) = if lower.starts_with("https://") {
+        (&trimmed[8..], 443u16)
+    } else if lower.starts_with("http://") {
+        (&trimmed[7..], 80u16)
+    } else {
+        return None;
     };
 
     let authority = after_scheme
         .split(['/', '?', '#'])
         .next()
         .unwrap_or("");
-    if authority.is_empty() {
-        return false;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
     }
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if host_port.starts_with('[') {
-        let Some(end_bracket) = host_port.find(']') else {
-            return false;
+
+    let (host_raw, port) = if authority.starts_with('[') {
+        let end_bracket = authority.find(']')?;
+        let host_part = &authority[1..end_bracket];
+        let rest = &authority[end_bracket + 1..];
+        let p = if let Some(port_str) = rest.strip_prefix(':') {
+            port_str.parse::<u16>().ok()?
+        } else if rest.is_empty() {
+            default_port
+        } else {
+            return None;
         };
-        &host_port[1..end_bracket]
+        (host_part, p)
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return None;
+        }
+        let p = port_str.parse::<u16>().ok()?;
+        (h, p)
     } else {
-        host_port.split(':').next().unwrap_or("")
+        (authority, default_port)
     };
 
-    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if host_lower.is_empty()
-        || host_lower == "localhost"
+    let host_lower = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty() {
+        return None;
+    }
+    Some((host_lower, port))
+}
+
+pub fn is_safe_public_http_url(raw: &str) -> bool {
+    let Some((host_lower, _port)) = parse_http_host_and_port(raw) else {
+        return false;
+    };
+    if host_lower == "localhost"
         || host_lower.ends_with(".localhost")
         || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+        || host_lower.ends_with(".home.arpa")
     {
         return false;
+    }
+
+    if let Ok(v6) = host_lower.parse::<Ipv6Addr>() {
+        return !is_disallowed_ipv6(v6);
+    }
+
+    // Reject shorthand, decimal, octal, or hex IPv4 literals (e.g. 127.1, 2130706433, 0x7f000001, 0177.0.0.1).
+    let labels: Vec<&str> = host_lower.split('.').collect();
+    if labels.iter().all(|l| is_numeric_ipv4_label(l)) {
+        if labels.len() != 4 || labels.iter().any(|l| (l.len() > 1 && l.starts_with('0')) || l.starts_with("0x")) {
+            return false;
+        }
+        return match host_lower.parse::<Ipv4Addr>() {
+            Ok(v4) => !is_disallowed_ipv4(v4),
+            Err(_) => false,
+        };
     }
 
     if let Ok(v4) = host_lower.parse::<Ipv4Addr>() {
         return !is_disallowed_ipv4(v4);
     }
-    if let Ok(v6) = host_lower.parse::<Ipv6Addr>() {
-        return !is_disallowed_ipv6(v6);
-    }
     true
+}
+
+fn resolve_and_validate_public_target(raw: &str) -> Result<(String, u16, IpAddr), String> {
+    if !is_safe_public_http_url(raw) {
+        return Err("Only public http(s) URLs are supported".into());
+    }
+    let (host, port) = parse_http_host_and_port(raw)
+        .ok_or_else(|| "Invalid http(s) URL".to_string())?;
+    let addrs: Vec<IpAddr> = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
+        .map(|sa| sa.ip())
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("No IP addresses resolved for {host}"));
+    }
+    for &ip in &addrs {
+        if is_disallowed_ip(ip) {
+            return Err("Blocked URL resolving to a private or non-public network address".into());
+        }
+    }
+    // Prefer IPv4 if available for broad compatibility, else first validated IP.
+    let chosen = addrs
+        .iter()
+        .copied()
+        .find(|ip| ip.is_ipv4())
+        .unwrap_or(addrs[0]);
+    Ok((host, port, chosen))
+}
+
+fn format_curl_resolve(host: &str, port: u16, ip: IpAddr) -> String {
+    let ip_str = match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    format!("{host}:{port}:{ip_str}")
+}
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+struct CurlHopResponse {
+    status: u16,
+    final_url: String,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+fn curl_exec_safe_hops(
+    initial_url: &str,
+    referer: Option<&str>,
+    extra_args: &[&str],
+    max_bytes: usize,
+    max_time_secs: u32,
+    capture_body: bool,
+) -> Result<CurlHopResponse, String> {
+    let mut current_url = initial_url.trim().to_string();
+
+    for _hop in 0..=MAX_REDIRECT_HOPS {
+        let (host, port, ip) = resolve_and_validate_public_target(&current_url)?;
+        let resolve_arg = format_curl_resolve(&host, port, ip);
+        let tmp_guard = if capture_body {
+            Some(TempFileGuard(
+                std::env::temp_dir().join(format!("linen_curl_{}.tmp", Uuid::new_v4())),
+            ))
+        } else {
+            None
+        };
+
+        let mut cmd = Command::new("/usr/bin/curl");
+        cmd.args([
+            "-sS",
+            "-g",
+            "--proto",
+            "=http,https",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            &max_time_secs.to_string(),
+            "--speed-time",
+            "20",
+            "--speed-limit",
+            "512",
+            "--resolve",
+            &resolve_arg,
+            "-A",
+            USER_AGENT,
+        ]);
+        if max_bytes > 0 {
+            cmd.args(["--max-filesize", &max_bytes.to_string()]);
+        }
+        if let Some(ref_url) = referer {
+            if is_safe_public_http_url(ref_url) {
+                cmd.args(["-e", ref_url]);
+            }
+        }
+        cmd.args(extra_args);
+        if let Some(guard) = &tmp_guard {
+            cmd.arg("-o").arg(&guard.0);
+        } else {
+            cmd.args(["-o", "/dev/null"]);
+        }
+        cmd.args([
+            "-w",
+            "__STATUS__:%{http_code}\n__REDIR__:%{redirect_url}\n__CT__:%{content_type}\n",
+            "--",
+            &current_url,
+        ]);
+
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed invoking curl: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("Network request failed: {}", stderr.trim()));
+        }
+
+        let meta = String::from_utf8_lossy(&out.stdout);
+        let mut status: u16 = 0;
+        let mut redir = String::new();
+        let mut content_type = String::new();
+        for line in meta.lines() {
+            if let Some(v) = line.strip_prefix("__STATUS__:") {
+                status = v.trim().parse().unwrap_or(0);
+            } else if let Some(v) = line.strip_prefix("__REDIR__:") {
+                redir = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("__CT__:") {
+                content_type = v.trim().to_ascii_lowercase();
+            }
+        }
+
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if redir.is_empty() {
+                return Err("Redirect response missing Location target".into());
+            }
+            if !is_safe_public_http_url(&redir) {
+                return Err("Blocked redirect to non-public or unsafe URL".into());
+            }
+            current_url = redir;
+            continue;
+        }
+
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status} fetching URL"));
+        }
+
+        let body = if let Some(guard) = &tmp_guard {
+            let meta_len = fs::metadata(&guard.0).map(|m| m.len() as usize).unwrap_or(0);
+            if max_bytes > 0 && meta_len > max_bytes {
+                return Err("Downloaded file exceeds size limit".into());
+            }
+            fs::read(&guard.0).map_err(|e| format!("Failed reading downloaded media: {e}"))?
+        } else {
+            Vec::new()
+        };
+
+        return Ok(CurlHopResponse {
+            status,
+            final_url: current_url,
+            content_type,
+            body,
+        });
+    }
+
+    Err("Too many redirects".into())
 }
 
 fn format_duration_secs(secs: f64) -> Option<String> {
@@ -161,178 +410,41 @@ fn parse_json_u32(val: &serde_json::Value) -> Option<u32> {
 }
 
 fn curl_head_content_type(url: &str) -> Option<(String, String)> {
-    if !is_safe_public_http_url(url) {
-        return None;
-    }
-    let out = Command::new("/usr/bin/curl")
-        .args([
-            "-sSLIf",
-            "--proto",
-            "=http,https",
-            "--proto-redir",
-            "=http,https",
-            "--max-time",
-            "10",
-            "-A",
-            USER_AGENT,
-            "-w",
-            "\n__FINAL_URL__:%{url_effective}\n__CT__:%{content_type}",
-            "--",
-            url,
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut final_url = url.to_string();
-    let mut content_type = String::new();
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("__FINAL_URL__:") {
-            final_url = rest.trim().to_string();
-        } else if let Some(rest) = line.strip_prefix("__CT__:") {
-            content_type = rest.trim().to_ascii_lowercase();
-        }
-    }
-    if !is_safe_public_http_url(&final_url) {
-        return None;
-    }
-    Some((final_url, content_type))
+    let res = curl_exec_safe_hops(url, None, &["-I"], 0, 10, false).ok()?;
+    Some((res.final_url, res.content_type))
 }
 
 fn curl_get_probe_content_type(url: &str) -> Option<(String, String)> {
-    if !is_safe_public_http_url(url) {
-        return None;
-    }
-    let out = Command::new("/usr/bin/curl")
-        .args([
-            "-sSLf",
-            "--proto",
-            "=http,https",
-            "--proto-redir",
-            "=http,https",
-            "--max-time",
-            "8",
-            "-r",
-            "0-0",
-            "-o",
-            "/dev/null",
-            "-A",
-            USER_AGENT,
-            "-w",
-            "\n__FINAL_URL__:%{url_effective}\n__CT__:%{content_type}",
-            "--",
-            url,
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut final_url = url.to_string();
-    let mut content_type = String::new();
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("__FINAL_URL__:") {
-            final_url = rest.trim().to_string();
-        } else if let Some(rest) = line.strip_prefix("__CT__:") {
-            content_type = rest.trim().to_ascii_lowercase();
-        }
-    }
-    if !is_safe_public_http_url(&final_url) {
-        return None;
-    }
-    Some((final_url, content_type))
+    let res = curl_exec_safe_hops(url, None, &["-r", "0-0"], 1024, 10, false).ok()?;
+    Some((res.final_url, res.content_type))
 }
 
 pub fn curl_download_bytes(url: &str, referer: Option<&str>, max_bytes: usize) -> Result<Vec<u8>, String> {
-    if !is_safe_public_http_url(url) {
-        return Err("Only public http(s) URLs are supported".into());
-    }
-    let mut cmd = Command::new("/usr/bin/curl");
-    cmd.args([
-        "-sSLf",
-        "--proto",
-        "=http,https",
-        "--proto-redir",
-        "=http,https",
-        "--max-time",
-        "25",
-        "--max-filesize",
-        &max_bytes.to_string(),
-        "-A",
-        USER_AGENT,
-    ]);
-    if let Some(ref_url) = referer {
-        if is_safe_public_http_url(ref_url) {
-            cmd.args(["-e", ref_url]);
-        }
-    }
-    cmd.args(["--", url]);
-
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Failed invoking curl: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("Download failed: {}", stderr.trim()));
-    }
-    if out.stdout.is_empty() {
+    let res = curl_exec_safe_hops(url, referer, &[], max_bytes, 120, true)?;
+    if res.body.is_empty() {
         return Err("Downloaded file was empty".into());
     }
-    Ok(out.stdout)
+    if res.content_type.starts_with("text/html") || res.content_type.starts_with("application/xhtml") {
+        return Err("URL returned an HTML page instead of a media file".into());
+    }
+    let _ = res.status;
+    Ok(res.body)
 }
 
 fn fetch_html(url: &str) -> Result<(String, String, String), String> {
-    if !is_safe_public_http_url(url) {
-        return Err("Only public http(s) URLs are supported".into());
-    }
-    let marker_url = "\n__LINEN_FINAL_URL__:";
-    let marker_ct = "\n__LINEN_CT__:";
-    let out = Command::new("/usr/bin/curl")
-        .args([
-            "-sSL",
-            "--proto",
-            "=http,https",
-            "--proto-redir",
-            "=http,https",
-            "--max-time",
-            "15",
-            "--max-filesize",
-            "8388608",
-            "-A",
-            USER_AGENT,
+    let res = curl_exec_safe_hops(
+        url,
+        None,
+        &[
             "-H",
             "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "-w",
-            &format!("{marker_url}%{{url_effective}}{marker_ct}%{{content_type}}"),
-            "--",
-            url,
-        ])
-        .output()
-        .map_err(|e| format!("Failed fetching page: {e}"))?;
-    if !out.status.success() {
-        return Err("Could not reach URL".into());
-    }
-    let full = String::from_utf8_lossy(&out.stdout);
-    let (body_and_url, ct) = if let Some(idx) = full.rfind(marker_ct) {
-        (&full[..idx], full[idx + marker_ct.len()..].trim().to_ascii_lowercase())
-    } else {
-        (full.as_ref(), String::new())
-    };
-    let (html, final_url) = if let Some(idx) = body_and_url.rfind(marker_url) {
-        (
-            body_and_url[..idx].to_string(),
-            body_and_url[idx + marker_url.len()..].trim().to_string(),
-        )
-    } else {
-        (body_and_url.to_string(), url.to_string())
-    };
-    if !is_safe_public_http_url(&final_url) {
-        return Err("Redirected to disallowed URL".into());
-    }
-    Ok((final_url, html, ct))
+        ],
+        8_388_608,
+        15,
+        true,
+    )?;
+    let html = String::from_utf8_lossy(&res.body).into_owned();
+    Ok((res.final_url, html, res.content_type))
 }
 
 fn decode_html_entities(input: &str) -> String {
@@ -2333,6 +2445,17 @@ mod tests {
             "http://[::ffff:10.0.0.5]/a",
             "http://printer.local/status",
             "http://0.0.0.0/a",
+            "http://127.1/a",
+            "http://2130706433/a",
+            "http://0x7f000001/a",
+            "http://0177.0.0.1/a",
+            "http://224.0.0.1/a",
+            "http://255.255.255.255/a",
+            "http://[ff02::1]/a",
+            "http://[64:ff9b::127.0.0.1]/a",
+            "http://[2002:7f00:0001::1]/a",
+            "http://user:pass@example.com/a",
+            "http://service.internal/a",
         ] {
             assert!(!is_safe_public_http_url(bad), "expected blocked: {bad}");
         }

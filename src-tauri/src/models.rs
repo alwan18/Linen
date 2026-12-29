@@ -54,6 +54,8 @@ pub struct VaultState {
     pub collections: Vec<Collection>,
     pub sync: SyncInfo,
     pub theme: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +65,8 @@ pub struct McpConfigInfo {
     pub vault_path: String,
     pub config_json: String,
     pub binary_built: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

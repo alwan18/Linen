@@ -2,7 +2,16 @@
   "name": "linen",
   "private": true,
   "version": "0.1.0",
-  "description": "Linen: Personal macOS Visual Asset Vault (Rust + Tauri v2, Fluid Edition)",
+  "description": "Linen: Local-first macOS visual reference vault with MCP support",
+  "license": "MIT",
+  "homepage": "https://github.com/alwan18/Linen#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alwan18/Linen.git"
+  },
+  "bugs": {
+    "url": "https://github.com/alwan18/Linen/issues"
+  },
   "type": "module",
   "scripts": {
     "dev": "vite",

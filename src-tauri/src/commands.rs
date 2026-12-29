@@ -5,7 +5,14 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
+
+const MAX_CLIPBOARD_DECODED_BYTES: usize = 40 * 1024 * 1024;
+const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
+    "app", "command", "workflow", "scpt", "scptd", "applescript", "sh", "bash", "zsh", "csh",
+    "pkg", "mpkg", "dmg", "action", "terminal", "tool", "exec", "bin", "jar", "jnlp", "inetloc",
+    "webloc", "exe", "bat", "cmd", "msi", "ps1",
+];
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,7 +28,11 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         .next_back()
         .unwrap_or(input)
         .as_bytes();
-    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    let estimated = clean.len() * 3 / 4;
+    if estimated > MAX_CLIPBOARD_DECODED_BYTES {
+        return Err("Clipboard payload exceeds 40 MB limit".into());
+    }
+    let mut out = Vec::with_capacity(estimated);
     let mut buf: u32 = 0;
     let mut bits: u8 = 0;
     for &b in clean {
@@ -38,6 +49,9 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         bits += 6;
         if bits >= 8 {
             bits -= 8;
+            if out.len() >= MAX_CLIPBOARD_DECODED_BYTES {
+                return Err("Clipboard payload exceeds 40 MB limit".into());
+            }
             out.push(((buf >> bits) & 0xFF) as u8);
         }
     }
@@ -46,12 +60,17 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
 
 pub struct AppState {
     pub db: Mutex<VaultDb>,
+    pub recovery_notice: Mutex<Option<String>>,
 }
 
 #[tauri::command]
 pub fn get_vault_state(state: State<'_, AppState>) -> Result<VaultState, String> {
     let db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
-    db.load_state().map_err(|e| e.to_string())
+    let mut vault_state = db.load_state().map_err(|e| e.to_string())?;
+    if let Ok(notice) = state.recovery_notice.lock() {
+        vault_state.recovery_notice = notice.clone();
+    }
+    Ok(vault_state)
 }
 
 #[tauri::command]
@@ -328,24 +347,31 @@ pub fn sync_vault_now(state: State<'_, AppState>) -> Result<SyncInfo, String> {
 #[tauri::command]
 pub fn switch_vault_folder(
     path: String,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<VaultState, String> {
     let new_dir = PathBuf::from(path);
     let mut guard = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
     let seed_dir = guard.seed_dir.clone();
     let new_db = VaultDb::open(new_dir.clone(), seed_dir).map_err(|e| e.to_string())?;
+    let assets_dir = new_db.vault_dir.join("assets");
+    let _ = app.asset_protocol_scope().allow_directory(&assets_dir, true);
     save_active_vault_dir(&new_dir);
     *guard = new_db;
     guard.write_sync_manifest().ok();
+    if let Ok(mut notice) = state.recovery_notice.lock() {
+        *notice = None;
+    }
     guard.load_state().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn copy_file_to_clipboard(asset_id: String, state: State<'_, AppState>) -> Result<(), String> {
-    let db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
-    let path = db
-        .get_asset_path(&asset_id)
-        .ok_or_else(|| "Asset not found".to_string())?;
+    let path = {
+        let db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
+        db.get_asset_path(&asset_id)
+            .ok_or_else(|| "Asset not found in vault".to_string())?
+    };
 
     if !path.exists() {
         return Err(format!("Asset file not found: {}", path.display()));
@@ -353,7 +379,7 @@ pub fn copy_file_to_clipboard(asset_id: String, state: State<'_, AppState>) -> R
 
     #[cfg(target_os = "macos")]
     {
-        let status = Command::new("osascript")
+        let status = Command::new("/usr/bin/osascript")
             .args([
                 "-e",
                 "on run argv",
@@ -375,56 +401,94 @@ pub fn copy_file_to_clipboard(asset_id: String, state: State<'_, AppState>) -> R
 
 #[tauri::command]
 pub fn open_asset_in_app(asset_id: String, state: State<'_, AppState>) -> Result<(), String> {
-    let db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
-    let path = db
-        .get_asset_path(&asset_id)
-        .ok_or_else(|| "Asset not found".to_string())?;
+    let path = {
+        let db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
+        db.get_asset_path(&asset_id)
+            .ok_or_else(|| "Asset not found in vault".to_string())?
+    };
     if !path.exists() {
         return Err(format!("Asset file not found: {}", path.display()));
     }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if BLOCKED_OPEN_EXTENSIONS.contains(&lower.as_str()) {
+            return Err(format!(
+                "Opening executable or script files (.{lower}) directly from Linen is blocked for security"
+            ));
+        }
+    }
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
+        let status = Command::new("/usr/bin/open")
+            .arg("--")
             .arg(&path)
-            .spawn()
+            .status()
             .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("Failed to open asset in default application".to_string());
+        }
     }
     Ok(())
 }
 
 #[tauri::command]
-pub fn reveal_assets_in_finder(paths: Vec<String>) -> Result<(), String> {
-    let existing: Vec<PathBuf> = paths
-        .into_iter()
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
-        .collect();
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err("Only http(s) URLs can be opened externally".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Invalid external URL".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("/usr/bin/open")
+            .arg("--")
+            .arg(trimmed)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("Failed to open URL in browser".to_string());
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reveal_assets_in_finder(
+    asset_ids: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let existing: Vec<PathBuf> = {
+        let db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
+        asset_ids
+            .iter()
+            .filter_map(|id| db.get_asset_path(id))
+            .filter(|p| p.exists())
+            .collect()
+    };
     if existing.is_empty() {
         return Err("No asset files found to reveal".to_string());
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
+        let status = Command::new("/usr/bin/open")
             .arg("-R")
+            .arg("--")
             .args(&existing)
-            .spawn()
+            .status()
             .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("Failed to reveal files in Finder".to_string());
+        }
     }
     Ok(())
 }
 
 #[tauri::command]
 pub fn reveal_asset_in_finder(asset_id: String, state: State<'_, AppState>) -> Result<(), String> {
-    let db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
-    let path = db
-        .get_asset_path(&asset_id)
-        .ok_or_else(|| "Asset not found".to_string())?;
-    if !path.exists() {
-        return Err(format!("Asset file not found: {}", path.display()));
-    }
-    reveal_assets_in_finder(vec![path.to_string_lossy().to_string()])
+    reveal_assets_in_finder(vec![asset_id], state)
 }
 
 #[tauri::command]
@@ -433,25 +497,35 @@ pub fn get_mcp_config(state: State<'_, AppState>) -> Result<McpConfigInfo, Strin
     let vault_path = db.vault_dir.to_string_lossy().to_string();
 
     let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut warning: Option<String> = None;
+
     if let Ok(exe) = std::env::current_exe() {
+        let exe_str = exe.to_string_lossy();
+        if exe_str.contains("/AppTranslocation/") || exe_str.starts_with("/Volumes/") {
+            warning = Some(
+                "Move Linen.app into /Applications and relaunch before copying your MCP config so the path stays stable."
+                    .to_string(),
+            );
+        }
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("linen-mcp"));
         }
     }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    candidates.push(manifest_dir.join("target").join("release").join("linen-mcp"));
-    candidates.push(manifest_dir.join("target").join("debug").join("linen-mcp"));
+
+    #[cfg(debug_assertions)]
+    {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        candidates.push(manifest_dir.join("target").join("release").join("linen-mcp"));
+        candidates.push(manifest_dir.join("target").join("debug").join("linen-mcp"));
+    }
+
+    candidates.push(PathBuf::from("/Applications/Linen.app/Contents/MacOS/linen-mcp"));
 
     let chosen = candidates
         .iter()
         .find(|p| p.exists())
         .cloned()
-        .unwrap_or_else(|| {
-            manifest_dir
-                .join("target")
-                .join("release")
-                .join("linen-mcp")
-        });
+        .unwrap_or_else(|| PathBuf::from("/Applications/Linen.app/Contents/MacOS/linen-mcp"));
     let binary_built = chosen.exists();
     let binary_path = chosen.to_string_lossy().to_string();
 
@@ -471,5 +545,6 @@ pub fn get_mcp_config(state: State<'_, AppState>) -> Result<McpConfigInfo, Strin
         vault_path,
         config_json,
         binary_built,
+        warning,
     })
 }

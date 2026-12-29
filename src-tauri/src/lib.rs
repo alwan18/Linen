@@ -6,29 +6,37 @@ pub mod mcp;
 pub mod models;
 
 use commands::AppState;
-use db::{default_vault_dir, VaultDb};
-use std::path::PathBuf;
+use db::{default_fallback_vault_dir, default_vault_dir, VaultDb};
 use std::sync::Mutex;
 use tauri::Manager;
 
-fn resolve_seed_dir(app: &tauri::App) -> Option<PathBuf> {
-    if let Ok(res_dir) = app.path().resource_dir() {
-        let candidate = res_dir.join("resources").join("seed-assets");
-        if candidate.exists() {
-            return Some(candidate);
-        }
-        let flat = res_dir.join("seed-assets");
-        if flat.exists() {
-            return Some(flat);
+fn open_vault_with_recovery(app: &tauri::App) -> Result<(VaultDb, Option<String>), Box<dyn std::error::Error>> {
+    let preferred = default_vault_dir();
+    match VaultDb::open(preferred.clone(), None) {
+        Ok(db) => Ok((db, None)),
+        Err(primary_err) => {
+            let notice = format!(
+                "Could not open saved vault at '{}' ({}). Loaded fallback vault instead. Use Choose Folder to reconnect.",
+                preferred.display(),
+                primary_err
+            );
+            let fallback = default_fallback_vault_dir();
+            if fallback != preferred {
+                if let Ok(db) = VaultDb::open(fallback, None) {
+                    return Ok((db, Some(notice)));
+                }
+            }
+            if let Ok(local_data) = app.path().app_local_data_dir() {
+                let app_vault = local_data.join("Linen Vault");
+                if let Ok(db) = VaultDb::open(app_vault, None) {
+                    return Ok((db, Some(notice)));
+                }
+            }
+            let temp_vault = std::env::temp_dir().join("Linen Vault Recovery");
+            let db = VaultDb::open(temp_vault, None)?;
+            Ok((db, Some(notice)))
         }
     }
-    let dev_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("resources")
-        .join("seed-assets");
-    if dev_candidate.exists() {
-        return Some(dev_candidate);
-    }
-    None
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -36,11 +44,12 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let vault_dir = default_vault_dir();
-            let seed_dir = resolve_seed_dir(app);
-            let vault_db = VaultDb::open(vault_dir, seed_dir)?;
+            let (vault_db, recovery_notice) = open_vault_with_recovery(app)?;
+            let assets_dir = vault_db.vault_dir.join("assets");
+            let _ = app.asset_protocol_scope().allow_directory(&assets_dir, true);
             app.manage(AppState {
                 db: Mutex::new(vault_db),
+                recovery_notice: Mutex::new(recovery_notice),
             });
             Ok(())
         })
@@ -64,6 +73,7 @@ pub fn run() {
             commands::switch_vault_folder,
             commands::copy_file_to_clipboard,
             commands::open_asset_in_app,
+            commands::open_external_url,
             commands::reveal_asset_in_finder,
             commands::reveal_assets_in_finder,
             commands::get_mcp_config,

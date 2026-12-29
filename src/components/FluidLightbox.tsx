@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { PhIcon } from '../icons';
 import { prefersReducedMotion } from '../physics';
-import { resolveAssetPoster, resolveAssetSrc } from '../api/vault';
+import { resolveAssetPoster, resolveAssetSrc, vaultApi } from '../api/vault';
 import { colorDistanceHex } from '../utils/color';
 import { useModalFocusTrap } from '../utils/focusTrap';
 import { AssetMedia } from './AssetMedia';
@@ -358,6 +358,10 @@ export function FluidLightbox({
                     target="_blank"
                     rel="noreferrer"
                     className="lb-savee-source-link"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      vaultApi.openExternalUrl(asset.url).catch(() => {});
+                    }}
                   >
                     <span className="lb-savee-source-domain">{sourceDomain}</span>
                     <PhIcon name="arrow-up-right" size={14} />
@@ -511,6 +515,10 @@ export function FluidLightbox({
                               rel="noreferrer"
                               className="lb-savee-spec-link"
                               title={asset.url}
+                              onClick={(e) => {
+                                e.preventDefault();
+                                vaultApi.openExternalUrl(asset.url).catch(() => {});
+                              }}
                             >
                               <span>{asset.url.replace(/^https?:\/\/(www\.)?/i, '')}</span>
                               <PhIcon name="arrow-up-right" size={12} />

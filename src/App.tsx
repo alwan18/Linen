@@ -206,11 +206,22 @@ export default function App() {
   const [colorFilterHex, setColorFilterHex] = useState<string | null>(null);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
 
-  const [selectedId, setSelectedId] = useState('ed_01');
+  const [selectedId, setSelectedId] = useState('');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [selectMode, setSelectMode] = useState(false);
   const [batchColTargetIds, setBatchColTargetIds] = useState<string[] | null>(null);
-  const [columns, setColumns] = useState(4);
+  const [columns, setColumns] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem('linen-grid-columns');
+      if (raw !== null && raw !== '') {
+        const saved = Math.round(Number(raw));
+        if (Number.isFinite(saved)) return Math.max(2, Math.min(6, saved));
+      }
+    } catch {
+      // ignore
+    }
+    return 4;
+  });
 
   const [gridGap, setGridGap] = useState<number>(() => {
     try {
@@ -270,7 +281,7 @@ export default function App() {
     } catch {
       // ignore storage errors
     }
-    return ['ed_01', 'ed_02', 'ed_03', 'ed_04', 'ed_05'];
+    return [];
   });
   const [cmdkOpen, setCmdkOpen] = useState(false);
   const [vaultSheetOpen, setVaultSheetOpen] = useState(false);
@@ -305,7 +316,7 @@ export default function App() {
     } catch {
       // ignore storage errors
     }
-    return 'Architecture';
+    return '';
   });
   const updateQuickSaveFolder = useCallback((folder: string) => {
     setQuickSaveFolder(folder);
@@ -468,8 +479,10 @@ export default function App() {
           setTheme(sysDark ? 'dark' : 'light');
         }
         if (st.assets.length > 0) {
-          const preferred = st.assets.find((a) => a.id === 'ed_01') || st.assets[0];
-          setSelectedId(preferred.id);
+          setSelectedId(st.assets[0].id);
+        }
+        if (st.recoveryNotice) {
+          showToast(st.recoveryNotice, 'warning', { isError: true });
         }
       })
       .catch(() => {
@@ -770,7 +783,12 @@ export default function App() {
   // FLIP masonry reflow helper when changing column density
   const changeColumnsWithFlip = useCallback(
     (nextCols: number) => {
-      const clamped = Math.max(2, Math.min(5, nextCols));
+      const clamped = Math.max(2, Math.min(6, Math.round(nextCols)));
+      try {
+        localStorage.setItem('linen-grid-columns', String(clamped));
+      } catch {
+        // ignore storage errors
+      }
       const scroll = galleryScrollRef.current;
       clearFlipTimers();
       if (!scroll || prefersReducedMotion()) {
@@ -1479,7 +1497,7 @@ export default function App() {
     async (items: Asset[]) => {
       if (items.length === 0) return;
       try {
-        await vaultApi.revealAssetsInFinder(items.map((a) => a.filePath));
+        await vaultApi.revealAssetsInFinder(items.map((a) => a.id));
         showToast(
           items.length === 1
             ? `Revealed ${items[0].filename} in Finder`
@@ -2877,7 +2895,11 @@ export default function App() {
                       const inSelectMode = selectMode || selectedIds.length > 0;
                       const isBatchSelected = selectedIdSet.has(asset.id);
                       const isCardMenuOpen = cardMenu?.asset.id === asset.id || cardColMenu?.asset.id === asset.id;
-                      const displayCollection = asset.folder || quickSaveFolder || 'Collection';
+                      const validQuickSave =
+                        quickSaveFolder && collections.some((c) => c.name === quickSaveFolder)
+                          ? quickSaveFolder
+                          : collections[0]?.name || '';
+                      const displayCollection = asset.folder || validQuickSave || 'Collection';
                       const isSavedToTarget = Boolean(asset.folder) && asset.folder === displayCollection;
                       return (
                         <article
@@ -2979,8 +3001,18 @@ export default function App() {
                                 e.stopPropagation();
                                 setCardMenu(null);
                                 if (!asset.folder) {
-                                  const target = quickSaveFolder || collections[0]?.name || '';
-                                  if (target) handleMoveAssets([asset.id], target);
+                                  const target = validQuickSave;
+                                  if (target) {
+                                    handleMoveAssets([asset.id], target);
+                                  } else {
+                                    const bar = e.currentTarget.parentElement;
+                                    const colBtn = bar?.querySelector<HTMLElement>('.card-col-pill');
+                                    setCardColMenu({
+                                      asset,
+                                      anchorRect: (colBtn || e.currentTarget).getBoundingClientRect(),
+                                      triggerEl: bar || e.currentTarget,
+                                    });
+                                  }
                                 } else if (cardColMenu?.asset.id === asset.id) {
                                   setCardColMenu(null);
                                 } else {
@@ -3412,8 +3444,15 @@ export default function App() {
           onQuickSave={(asset, rect, triggerEl) => {
             setCardMenu(null);
             if (!asset.folder) {
-              const target = quickSaveFolder || collections[0]?.name || '';
-              if (target) handleMoveAssets([asset.id], target);
+              const target =
+                quickSaveFolder && collections.some((c) => c.name === quickSaveFolder)
+                  ? quickSaveFolder
+                  : collections[0]?.name || '';
+              if (target) {
+                handleMoveAssets([asset.id], target);
+              } else {
+                setCardColMenu({ asset, anchorRect: rect, triggerEl });
+              }
             } else if (cardColMenu?.asset.id === asset.id) {
               setCardColMenu(null);
             } else {

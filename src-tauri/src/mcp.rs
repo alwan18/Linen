@@ -65,6 +65,7 @@ impl McpServer {
                     total_assets,
                 },
                 theme: "dark".to_string(),
+                recovery_notice: None,
             });
         }
 
@@ -341,19 +342,24 @@ impl McpServer {
         if trimmed.is_empty() {
             return Err("Asset has no local file path".to_string());
         }
-        let vault_canon = fs::canonicalize(&self.vault_dir)
-            .map_err(|e| format!("Cannot resolve vault directory: {e}"))?;
+        let assets_dir = self.vault_dir.join("assets");
+        let assets_canon = fs::canonicalize(&assets_dir)
+            .map_err(|e| format!("Cannot resolve vault assets directory: {e}"))?;
         let candidate = PathBuf::from(trimmed);
-        let full = if candidate.is_absolute() {
+        let full = if !candidate.is_absolute() {
+            self.vault_dir.join(&candidate)
+        } else if candidate.exists() {
             candidate
+        } else if let Some(fname) = candidate.file_name() {
+            assets_dir.join(fname)
         } else {
-            self.vault_dir.join(candidate)
+            candidate
         };
         let file_canon = fs::canonicalize(&full)
             .map_err(|e| format!("Asset file not found on disk ({}): {e}", full.display()))?;
-        if !file_canon.starts_with(&vault_canon) {
+        if !file_canon.starts_with(&assets_canon) || !file_canon.is_file() {
             return Err(
-                "Access denied: file path is outside the active Linen vault directory"
+                "Access denied: file path is outside the active Linen vault assets directory"
                     .to_string(),
             );
         }
@@ -1258,8 +1264,12 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        // 7. Path traversal rejection
+        // 7. Path traversal & vault-root DB read rejection
         assert!(server.resolve_safe_vault_path("/etc/passwd").is_err());
+        assert!(server.resolve_safe_vault_path("vault.db").is_err());
+        assert!(server
+            .resolve_safe_vault_path(&tmp.join("vault.db").to_string_lossy())
+            .is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { PhIcon } from '../icons';
-import { resolveAssetSrc } from '../api/vault';
+import { resolveAssetSrc, vaultApi } from '../api/vault';
 import { isVideoType } from './AssetMedia';
 import type { Asset } from '../types';
 
@@ -256,7 +256,11 @@ export function CardActionMenu({
           style={{ '--row-i': 3 } as React.CSSProperties}
           onMouseEnter={(e) => handleRowEnter(e.currentTarget)}
           onFocus={(e) => handleRowEnter(e.currentTarget)}
-          onClick={onClose}
+          onClick={(e) => {
+            e.preventDefault();
+            onClose();
+            vaultApi.openExternalUrl(asset.url).catch(() => {});
+          }}
         >
           <span>Source</span>
           <PhIcon name="arrow-up-right" size={17} />

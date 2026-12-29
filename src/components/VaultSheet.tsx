@@ -323,9 +323,12 @@ export function VaultSheet({
           <p className="mcp-card-desc">
             Lets Antigravity, Claude, and Cursor read assets, collections, colors, and images from your vault.
           </p>
+          {mcpConfig?.warning && (
+            <div className="mcp-card-warn">{mcpConfig.warning}</div>
+          )}
           {mcpConfig && !mcpConfig.binaryBuilt && (
             <div className="mcp-card-warn">
-              Run <code>npm run build:mcp</code> to compile the MCP server binary.
+              MCP server binary was not found alongside Linen.app. Move Linen.app into <code>/Applications</code> or build from source.
             </div>
           )}
           {mcpExpanded && mcpConfig && (

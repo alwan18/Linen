@@ -1,8 +1,10 @@
 [package]
 name = "linen-app"
 version = "0.1.0"
-description = "Linen: Personal macOS Visual Asset Vault (Fluid Edition)"
-authors = ["Linen"]
+description = "Linen: Local-first macOS visual reference vault with MCP support"
+authors = ["Alwan Rosyadi"]
+license = "MIT"
+repository = "https://github.com/alwan18/Linen"
 edition = "2021"
 default-run = "linen-app"
 
@@ -31,3 +33,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 uuid = { version = "1", features = ["v4"] }
 chrono = "0.4"
 sha2 = "0.10"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
