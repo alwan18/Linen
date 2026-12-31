@@ -45,6 +45,12 @@ export PATH="$HOME/.cargo/bin:$PATH"
 npm run tauri build
 ```
 
+## Exporting and restoring a vault
+
+Linen saves library changes in `vault.db` and exports a portable snapshot to `linen-vault.json`. Check **Profile & settings → Manifest export** before copying a vault. If it says **Pending**, choose **Sync Now** and wait for a timestamp. A failed export leaves committed edits in the local database.
+
+To restore from a snapshot, copy `linen-vault.json` and the matching `assets/` directory into a new folder. Keep the original vault intact. Open the new folder with **Choose Folder…**. Linen rebuilds the database when the folder has no existing library tables. If a referenced file is missing, restore the file from your backup and open the folder again.
+
 ## MCP Server (AI Access)
 
 Build the standalone read-only `linen-mcp` binary:
@@ -67,6 +73,8 @@ Add the generated config from **Profile & settings -> AI & MCP -> Copy Config** 
 }
 ```
 
+The configuration points to one vault. After switching folders, copy the updated configuration into your agent and restart it. The browser preview at [AI & MCP](http://localhost:1420/#mcp) shows sample paths when `npm run dev` is running.
+
 ### Tools
 - `get_vault_summary`: Vault path, asset counts, format breakdown, top palette colors, and collections.
 - `list_collections`: All collections and sub-collections with direct and group asset counts.
@@ -81,9 +89,14 @@ Add the generated config from **Profile & settings -> AI & MCP -> Copy Config** 
 - `linen://asset/{id}`
 - `linen://asset/{id}/metadata`
 
-## Running Rust Checks and Tests
+## Running checks and tests
+
+Run these commands from the project root after installing dependencies. The browser tests use a local Google Chrome installation and simulate the Tauri bridge. Rust tests use temporary vaults.
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
-cd src-tauri && cargo test && cargo clippy --all-targets
+npm test
+npm run build
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```

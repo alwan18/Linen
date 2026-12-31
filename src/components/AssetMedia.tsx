@@ -30,7 +30,7 @@ export function AssetMedia({
   assetType,
   mode,
   loading = 'eager',
-  hovered,
+  hovered = false,
   onDimensionsDetected,
 }: AssetMediaProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -46,18 +46,30 @@ export function AssetMedia({
   }, [poster]);
 
   const video = isVideoType(assetType, src);
+  const cardPoster = mode === 'card' && !posterFailed ? poster : null;
+  const preview = video && mode === 'card' && hovered && !prefersReducedMotion();
 
   useEffect(() => {
-    if (hovered === undefined || !video || mode !== 'card' || failed) return;
     const v = videoRef.current;
-    if (!v) return;
-    if (hovered && !prefersReducedMotion()) {
-      v.play().catch(() => {});
-    } else {
-      v.pause();
-      v.currentTime = 0;
+    if (!v || !preview || failed || !v.closest('.asset-card')?.matches(':hover')) return;
+    const reveal = () => v.classList.add('has-frame');
+    let frame: number | undefined;
+    if (cardPoster) {
+      if (typeof v.requestVideoFrameCallback === 'function') {
+        frame = v.requestVideoFrameCallback(reveal);
+      } else {
+        v.addEventListener('playing', reveal, { once: true });
+      }
     }
-  }, [hovered, video, mode, src, failed]);
+    v.play().catch(() => {});
+    return () => {
+      if (frame !== undefined) v.cancelVideoFrameCallback(frame);
+      v.removeEventListener('playing', reveal);
+      v.classList.remove('has-frame');
+      v.pause();
+      if (!cardPoster && v.currentTime > 0) v.currentTime = 0;
+    };
+  }, [src, failed, cardPoster, preview]);
 
   if (!video) {
     return (
@@ -71,18 +83,18 @@ export function AssetMedia({
     );
   }
 
-  // Thumbnail mode: show crisp poster image if available, else first video frame
+  if (poster && !posterFailed && mode === 'thumb') {
+    return (
+      <img
+        src={poster}
+        alt={alt}
+        loading={loading}
+        onError={() => setPosterFailed(true)}
+      />
+    );
+  }
+
   if (mode === 'thumb') {
-    if (poster && !posterFailed) {
-      return (
-        <img
-          src={poster}
-          alt={alt}
-          loading={loading}
-          onError={() => setPosterFailed(true)}
-        />
-      );
-    }
     if (failed || !src) {
       return (
         <div className="broken-media-fallback is-compact" role="img" aria-label={`Unavailable video: ${alt}`}>
@@ -102,6 +114,12 @@ export function AssetMedia({
       />
     );
   }
+
+  // Keep the same decoded poster mounted across hover, loading and playback.
+  const posterImage = cardPoster && (
+    <img src={cardPoster} alt={alt} loading={loading} onError={() => setPosterFailed(true)} />
+  );
+  if (posterImage && (!preview || failed || !src)) return <>{posterImage}</>;
 
   if (failed || !src) {
     return (
@@ -135,13 +153,11 @@ export function AssetMedia({
     );
   }
 
-  // Gallery card mode: clean poster/first-frame at rest, smooth muted hover preview (Eagle / Savee / Designeer feel)
-  return (
+  const cardVideo = (
     <video
       ref={videoRef}
       src={src}
-      poster={poster || undefined}
-      className="card-video-el"
+      className={cardPoster ? 'card-video-el card-video-preview' : 'card-video-el'}
       muted
       loop
       playsInline
@@ -153,25 +169,8 @@ export function AssetMedia({
           onDimensionsDetected?.(v.videoWidth, v.videoHeight, Number.isFinite(v.duration) ? v.duration : undefined);
         }
       }}
-      onMouseEnter={
-        hovered === undefined
-          ? () => {
-              const v = videoRef.current;
-              if (v && !prefersReducedMotion()) v.play().catch(() => {});
-            }
-          : undefined
-      }
-      onMouseLeave={
-        hovered === undefined
-          ? () => {
-              const v = videoRef.current;
-              if (v) {
-                v.pause();
-                v.currentTime = 0;
-              }
-            }
-          : undefined
-      }
     />
   );
+
+  return <>{posterImage}{cardVideo}</>;
 }

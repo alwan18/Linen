@@ -1,13 +1,22 @@
 use crate::color::{analyze_image_file, format_bytes};
 use crate::models::{Asset, AssetUpdatePayload, Collection, SyncInfo, VaultState};
 use chrono::Local;
-use rusqlite::{params, Connection, OpenFlags, Result};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
+
+mod manifest;
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteResult {
+    pub deleted: usize,
+    pub cleanup_errors: Vec<String>,
+}
 
 pub struct ImportBytesRequest<'a> {
     pub bytes: &'a [u8],
@@ -26,6 +35,7 @@ pub struct ImportBytesRequest<'a> {
 
 pub struct VaultDb {
     pub vault_dir: PathBuf,
+    pub vault_session: String,
     pub seed_dir: Option<PathBuf>,
     pub conn: Connection,
 }
@@ -40,23 +50,43 @@ impl VaultDb {
         conn.busy_timeout(Duration::from_millis(3000))?;
         Ok(Self {
             vault_dir,
+            vault_session: Uuid::new_v4().to_string(),
             seed_dir: None,
             conn,
         })
     }
 
-    pub fn open(vault_dir: PathBuf, seed_dir: Option<PathBuf>) -> Result<Self> {
+    pub fn open(
+        vault_dir: PathBuf,
+        seed_dir: Option<PathBuf>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         fs::create_dir_all(vault_dir.join("assets"))
             .map_err(|_| rusqlite::Error::InvalidPath(vault_dir.join("assets")))?;
         let db_path = vault_dir.join("vault.db");
-        let conn = Connection::open(db_path)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
-        conn.execute_batch(
-            "
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
-            PRAGMA foreign_keys = ON;
+        let mut db = Self {
+            vault_dir,
+            vault_session: Uuid::new_v4().to_string(),
+            seed_dir,
+            conn: Connection::open(db_path)?,
+        };
+        db.conn.busy_timeout(Duration::from_secs(5))?;
+        db.conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
+        )?;
 
+        // Schema and restore commit together. A failed restore must be retried on reopen.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &db.conn, rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let initialized: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='assets')",
+            [],
+            |row| row.get(0),
+        )?;
+        tx.execute_batch(
+            "
             CREATE TABLE IF NOT EXISTS assets (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -112,11 +142,11 @@ impl VaultDb {
             ",
         )?;
 
-        let mut db = Self {
-            vault_dir,
-            seed_dir,
-            conn,
-        };
+        db.initialize_manifest_tracking()?;
+        if !initialized {
+            db.recover_manifest()?;
+        }
+        tx.commit()?;
         db.run_migrations()?;
         db.seed_defaults_if_empty()?;
         Ok(db)
@@ -730,48 +760,62 @@ impl VaultDb {
         Ok(())
     }
 
-    pub fn load_state(&self) -> Result<VaultState> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, title, filename, file_path, seed_url, poster_url, notes, url, dimensions,
-                    size_label, size_bytes, asset_type, duration, imported, rating,
-                    folder, collection_group, colors_json, tone, height, bookmarked,
-                    trashed, sha256
-             FROM assets
-             ORDER BY sort_index ASC, imported DESC",
-        )?;
+    const ASSET_SELECT: &'static str =
+        "SELECT id, title, filename, file_path, seed_url, poster_url, notes, url, dimensions,
+                size_label, size_bytes, asset_type, duration, imported, rating,
+                folder, collection_group, colors_json, tone, height, bookmarked,
+                trashed, sha256
+         FROM assets";
 
-        let asset_rows = stmt.query_map([], |row| {
-            let colors_json: String = row.get(17)?;
-            let colors: Vec<String> = serde_json::from_str(&colors_json).unwrap_or_default();
-            let raw_file_path: String = row.get(3)?;
-            let raw_poster_url: Option<String> = row.get(5)?;
-            Ok(Asset {
-                id: row.get(0)?,
-                title: row.get(1)?,
-                filename: row.get(2)?,
-                file_path: self.resolve_vault_path_string(&raw_file_path),
-                seed_url: row.get(4)?,
-                poster_url: raw_poster_url.map(|p| self.resolve_vault_path_string(&p)),
-                notes: row.get(6)?,
-                url: row.get(7)?,
-                dimensions: row.get(8)?,
-                size: row.get(9)?,
-                size_bytes: row.get::<_, i64>(10)? as u64,
-                asset_type: row.get(11)?,
-                duration: row.get(12)?,
-                imported: row.get(13)?,
-                rating: row.get(14)?,
-                folder: row.get(15)?,
-                collection_group: row.get(16)?,
-                tags: Vec::new(),
-                colors,
-                tone: row.get(18)?,
-                height: row.get(19)?,
-                bookmarked: row.get::<_, i32>(20)? != 0,
-                trashed: row.get::<_, i32>(21)? != 0,
-                sha256: row.get(22)?,
-            })
-        })?;
+    fn decode_asset(&self, row: &rusqlite::Row<'_>) -> Result<Asset> {
+        let colors_json: String = row.get(17)?;
+        let colors: Vec<String> = serde_json::from_str(&colors_json).unwrap_or_default();
+        let raw_file_path: String = row.get(3)?;
+        let raw_poster_url: Option<String> = row.get(5)?;
+        Ok(Asset {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            filename: row.get(2)?,
+            file_path: self.resolve_vault_path_string(&raw_file_path),
+            seed_url: row.get(4)?,
+            poster_url: raw_poster_url.map(|p| self.resolve_vault_path_string(&p)),
+            notes: row.get(6)?,
+            url: row.get(7)?,
+            dimensions: row.get(8)?,
+            size: row.get(9)?,
+            size_bytes: row.get::<_, i64>(10)? as u64,
+            asset_type: row.get(11)?,
+            duration: row.get(12)?,
+            imported: row.get(13)?,
+            rating: row.get(14)?,
+            folder: row.get(15)?,
+            collection_group: row.get(16)?,
+            tags: Vec::new(),
+            colors,
+            tone: row.get(18)?,
+            height: row.get(19)?,
+            bookmarked: row.get::<_, i32>(20)? != 0,
+            trashed: row.get::<_, i32>(21)? != 0,
+            sha256: row.get(22)?,
+        })
+    }
+
+    pub(crate) fn asset_by_id(&self, id: &str) -> Result<Option<Asset>> {
+        let query = format!("{} WHERE id = ?1", Self::ASSET_SELECT);
+        let mut asset = self
+            .conn
+            .query_row(&query, [id], |row| self.decode_asset(row))
+            .optional()?;
+        if let Some(asset) = &mut asset {
+            asset.tags = self.get_tags_for_asset(&asset.id)?;
+        }
+        Ok(asset)
+    }
+
+    pub fn load_state(&self) -> Result<VaultState> {
+        let query = format!("{} ORDER BY sort_index ASC, imported DESC", Self::ASSET_SELECT);
+        let mut stmt = self.conn.prepare(&query)?;
+        let asset_rows = stmt.query_map([], |row| self.decode_asset(row))?;
 
         let mut assets = Vec::new();
         for a in asset_rows {
@@ -829,7 +873,8 @@ impl VaultDb {
             collections,
             sync: SyncInfo {
                 vault_path: vault_path_str,
-                last_synced_label: "Just now".into(),
+                vault_session: self.vault_session.clone(),
+                last_synced_label: self.manifest_status()?,
                 total_assets,
             },
             theme,
@@ -845,7 +890,11 @@ impl VaultDb {
         rows.collect()
     }
 
-    pub fn import_file(&mut self, src_path: &Path, folder: &str) -> std::result::Result<Asset, String> {
+    pub fn import_file(
+        &mut self,
+        src_path: &Path,
+        folder: &str,
+    ) -> std::result::Result<(Asset, bool), String> {
         if !src_path.exists() {
             return Err(format!("File not found: {}", src_path.display()));
         }
@@ -868,7 +917,7 @@ impl VaultDb {
             .replace(['-', '_'], " ");
         let title = capitalize_first(&stem);
 
-        let (asset, _duplicate) = self.import_bytes(ImportBytesRequest {
+        self.import_bytes(ImportBytesRequest {
             bytes: &bytes,
             orig_name: &orig_name,
             ext_upper: &ext,
@@ -881,8 +930,7 @@ impl VaultDb {
             width_hint: None,
             height_hint: None,
             duration_hint: None,
-        })?;
-        Ok(asset)
+        })
     }
 
     pub fn import_bytes(
@@ -895,16 +943,17 @@ impl VaultDb {
         let sha256 = format!("{:x}", hasher.finalize());
 
         // Duplicate guard: check non-trashed SHA-256 or identical source_url
-        if let Ok(existing_id) = self.conn.query_row(
+        let existing_id = self.conn.query_row(
             "SELECT id FROM assets WHERE trashed = 0 AND (sha256 = ?1 OR (?2 != '' AND url = ?2)) LIMIT 1",
-            params![sha256, req.source_url.unwrap_or("")],
+            params![sha256, req.source_url.unwrap_or("").trim()],
             |r| r.get::<_, String>(0),
-        ) {
-            if let Ok(state) = self.load_state() {
-                if let Some(found) = state.assets.into_iter().find(|a| a.id == existing_id) {
-                    return Ok((found, true));
-                }
-            }
+        ).optional().map_err(|e| format!("Could not check for duplicates: {e}"))?;
+        if let Some(id) = existing_id {
+            let existing = self
+                .asset_by_id(&id)
+                .map_err(|e| format!("Could not read duplicate: {e}"))?
+                .ok_or_else(|| format!("Duplicate asset {id} disappeared during import"))?;
+            return Ok((existing, true));
         }
 
         let safe_name: String = req
@@ -924,20 +973,26 @@ impl VaultDb {
             safe_name
         };
 
-        let id = format!("asset_{}", &Uuid::new_v4().to_string()[..8]);
-        let stored_name = format!("{}_{}", id, safe_name);
+        let id = format!("asset_{}", Uuid::new_v4().simple());
+        // Keep the full original filename in metadata, even for long source names.
+        let stored_name = if id.len() + 1 + safe_name.len() <= 255 {
+            format!("{id}_{safe_name}")
+        } else {
+            let ext = Path::new(&safe_name).extension().and_then(|s| s.to_str()).unwrap_or("bin");
+            format!("{id}.{ext:.32}")
+        };
         let assets_dir = self.vault_dir.join("assets");
         let dest_path = assets_dir.join(&stored_name);
-        fs::write(&dest_path, req.bytes)
+        write_new_asset(&dest_path, req.bytes)
             .map_err(|e| format!("Failed saving asset into vault: {e}"))?;
 
         let mut persisted_poster_path: Option<PathBuf> = None;
         let mut poster_url_rel: Option<String> = None;
         let mut analysis = if let Some(pbytes) = req.poster_bytes {
             let p_ext = detect_image_ext(pbytes);
-            let poster_filename = format!("{}_poster.{}", id, p_ext);
+            let poster_filename = format!("{id}.poster.{p_ext}");
             let poster_path = assets_dir.join(&poster_filename);
-            if fs::write(&poster_path, pbytes).is_ok() {
+            if write_new_asset(&poster_path, pbytes).is_ok() {
                 let a = analyze_image_file(&poster_path, &p_ext.to_ascii_uppercase());
                 poster_url_rel = Some(format!("assets/{poster_filename}"));
                 persisted_poster_path = Some(poster_path);
@@ -1004,8 +1059,18 @@ impl VaultDb {
                 .unwrap_or_else(|_| req.folder.to_string())
         };
 
-        self.conn
-            .execute(
+        let mut tags = Vec::new();
+        for raw_tag in std::iter::once(req.folder).chain(req.extra_tags.iter().map(String::as_str))
+        {
+            let clean = raw_tag.trim();
+            if !clean.is_empty() && !tags.iter().any(|t: &String| t.eq_ignore_ascii_case(clean)) {
+                tags.push(clean.to_owned());
+            }
+        }
+
+        let insert = || -> Result<()> {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute(
                 "INSERT INTO assets (
                     id, title, filename, file_path, seed_url, poster_url, notes, url, dimensions,
                     size_label, size_bytes, asset_type, duration, imported, rating,
@@ -1039,37 +1104,23 @@ impl VaultDb {
                     sha256,
                     min_sort
                 ],
-            )
-            .map_err(|e| {
-                let _ = fs::remove_file(&dest_path);
-                if let Some(p) = &persisted_poster_path {
-                    let _ = fs::remove_file(p);
-                }
-                format!("DB insert failed: {e}")
-            })?;
-
-        let mut tags = Vec::new();
-        let folder_clean = req.folder.trim();
-        if !folder_clean.is_empty() {
-            self.conn
-                .execute(
-                    "INSERT OR IGNORE INTO asset_tags (asset_id, tag) VALUES (?1, ?2)",
-                    params![id, folder_clean],
-                )
-                .ok();
-            tags.push(folder_clean.to_string());
-        }
-        for raw_tag in req.extra_tags {
-            let clean = raw_tag.trim();
-            if !clean.is_empty() && !tags.iter().any(|t: &String| t.eq_ignore_ascii_case(clean)) {
-                self.conn
-                    .execute(
-                        "INSERT OR IGNORE INTO asset_tags (asset_id, tag) VALUES (?1, ?2)",
-                        params![id, clean],
-                    )
-                    .ok();
-                tags.push(clean.to_string());
+            )?;
+            for tag in &tags {
+                tx.execute(
+                    "INSERT INTO asset_tags (asset_id, tag) VALUES (?1, ?2)",
+                    params![id, tag],
+                )?;
             }
+            tx.commit()
+        };
+        if let Err(error) = insert() {
+            let mut message = format!("DB insert failed: {error}");
+            for path in std::iter::once(&dest_path).chain(persisted_poster_path.iter()) {
+                if let Err(err) = fs::remove_file(path) {
+                    message.push_str(&format!("; could not remove {}: {err}", path.display()));
+                }
+            }
+            return Err(message);
         }
 
         Ok((
@@ -1104,86 +1155,51 @@ impl VaultDb {
     }
 
     pub fn update_asset(&mut self, payload: &AssetUpdatePayload) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        if let Some(title) = &payload.title {
-            tx.execute(
-                "UPDATE assets SET title = ?1 WHERE id = ?2",
-                params![title, payload.id],
-            )?;
+        self.update_assets(std::slice::from_ref(payload))
+    }
+
+    pub fn update_assets(&mut self, changes: &[AssetUpdatePayload]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let mut update = tx.prepare(
+            "UPDATE assets SET
+                title = COALESCE(:title, title),
+                notes = COALESCE(:notes, notes),
+                url = COALESCE(:url, url),
+                dimensions = COALESCE(:dimensions, dimensions),
+                duration = CASE WHEN :duration IS NULL THEN duration ELSE NULLIF(:duration, '') END,
+                rating = COALESCE(:rating, rating),
+                folder = COALESCE(:folder, folder),
+                collection_group = CASE
+                    WHEN :group_name IS NOT NULL THEN :group_name
+                    WHEN :folder IS NULL THEN collection_group
+                    WHEN :folder = '' THEN ''
+                    ELSE COALESCE((SELECT COALESCE(parent, name) FROM collections
+                                   WHERE name = :folder OR id = :folder), :folder)
+                END,
+                bookmarked = COALESCE(:bookmarked, bookmarked),
+                trashed = COALESCE(:trashed, trashed)
+             WHERE id = :id",
+        )?;
+        for change in changes {
+            let updated = update.execute(rusqlite::named_params! {
+                ":id": change.id,
+                ":title": change.title,
+                ":notes": change.notes,
+                ":url": change.url,
+                ":dimensions": change.dimensions,
+                ":duration": change.duration.as_deref().map(str::trim),
+                ":rating": change.rating.map(|rating| rating.clamp(0, 5)),
+                ":folder": change.folder,
+                ":group_name": change.collection_group,
+                ":bookmarked": change.bookmarked,
+                ":trashed": change.trashed,
+            })?;
+            if updated != 1 {
+                return Err(rusqlite::Error::StatementChangedRows(updated));
+            }
         }
-        if let Some(notes) = &payload.notes {
-            tx.execute(
-                "UPDATE assets SET notes = ?1 WHERE id = ?2",
-                params![notes, payload.id],
-            )?;
-        }
-        if let Some(url) = &payload.url {
-            tx.execute(
-                "UPDATE assets SET url = ?1 WHERE id = ?2",
-                params![url, payload.id],
-            )?;
-        }
-        if let Some(dimensions) = &payload.dimensions {
-            tx.execute(
-                "UPDATE assets SET dimensions = ?1 WHERE id = ?2",
-                params![dimensions, payload.id],
-            )?;
-        }
-        if let Some(duration) = &payload.duration {
-            let trimmed = duration.trim();
-            let val: Option<&str> = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            };
-            tx.execute(
-                "UPDATE assets SET duration = ?1 WHERE id = ?2",
-                params![val, payload.id],
-            )?;
-        }
-        if let Some(rating) = payload.rating {
-            tx.execute(
-                "UPDATE assets SET rating = ?1 WHERE id = ?2",
-                params![rating.clamp(0, 5), payload.id],
-            )?;
-        }
-        if let Some(folder) = &payload.folder {
-            let resolved_group: String = if let Some(group) = &payload.collection_group {
-                group.clone()
-            } else if folder.is_empty() {
-                String::new()
-            } else {
-                tx.query_row(
-                    "SELECT COALESCE(parent, name) FROM collections WHERE name = ?1 OR id = ?1",
-                    params![folder],
-                    |r| r.get::<_, String>(0),
-                )
-                .unwrap_or_else(|_| folder.clone())
-            };
-            tx.execute(
-                "UPDATE assets SET folder = ?1, collection_group = ?2 WHERE id = ?3",
-                params![folder, resolved_group, payload.id],
-            )?;
-        } else if let Some(group) = &payload.collection_group {
-            tx.execute(
-                "UPDATE assets SET collection_group = ?1 WHERE id = ?2",
-                params![group, payload.id],
-            )?;
-        }
-        if let Some(bookmarked) = payload.bookmarked {
-            tx.execute(
-                "UPDATE assets SET bookmarked = ?1 WHERE id = ?2",
-                params![if bookmarked { 1 } else { 0 }, payload.id],
-            )?;
-        }
-        if let Some(trashed) = payload.trashed {
-            tx.execute(
-                "UPDATE assets SET trashed = ?1 WHERE id = ?2",
-                params![if trashed { 1 } else { 0 }, payload.id],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+        drop(update);
+        tx.commit()
     }
 
     pub fn add_tag(&mut self, asset_id: &str, tag: &str) -> Result<Vec<String>> {
@@ -1354,58 +1370,84 @@ impl VaultDb {
         Ok(())
     }
 
-    fn remove_file_if_in_vault_assets(&self, raw_path: &str) {
-        if raw_path.is_empty() {
-            return;
-        }
-        if let Ok(canon_file) = self.resolve_vault_asset_strict(raw_path) {
-            fs::remove_file(canon_file).ok();
-        }
+    pub fn delete_asset_permanently(&mut self, asset_id: &str) -> Result<DeleteResult> {
+        self.delete_assets_permanently(&[asset_id.to_owned()])
     }
 
-    pub fn delete_asset_permanently(&mut self, asset_id: &str) -> Result<()> {
-        let paths: Option<(String, Option<String>)> = self
-            .conn
-            .query_row(
-                "SELECT file_path, poster_url FROM assets WHERE id = ?1",
-                params![asset_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .ok();
-        // Delete from SQLite first so a DB failure never leaves a ghost row with lost files.
-        let deleted = self
-            .conn
-            .execute("DELETE FROM assets WHERE id = ?1", params![asset_id])?;
-        if deleted > 0 {
-            if let Some((file_path, poster_url)) = paths {
-                self.remove_file_if_in_vault_assets(&file_path);
-                if let Some(poster) = poster_url {
-                    self.remove_file_if_in_vault_assets(&poster);
-                }
+    pub fn delete_assets_permanently(&mut self, asset_ids: &[String]) -> Result<DeleteResult> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut delete =
+            tx.prepare("DELETE FROM assets WHERE id = ?1 RETURNING file_path, poster_url")?;
+        let mut rows = Vec::with_capacity(asset_ids.len());
+        for id in asset_ids {
+            if let Some(paths) = delete
+                .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?
+            {
+                rows.push(paths);
             }
         }
-        Ok(())
+        drop(delete);
+        self.finish_deletion(tx, rows)
     }
 
-    pub fn empty_trash(&mut self) -> Result<usize> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT file_path, poster_url FROM assets WHERE trashed = 1")?;
-        let rows: Vec<(String, Option<String>)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+    pub fn empty_trash(&mut self) -> Result<DeleteResult> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut delete =
+            tx.prepare("DELETE FROM assets WHERE trashed = 1 RETURNING file_path, poster_url")?;
+        let rows = delete
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<Vec<_>>>()?;
-        drop(stmt);
+        drop(delete);
+        self.finish_deletion(tx, rows)
+    }
 
-        let deleted = self.conn.execute("DELETE FROM assets WHERE trashed = 1", [])?;
-        if deleted > 0 {
-            for (file_path, poster_url) in &rows {
-                self.remove_file_if_in_vault_assets(file_path);
-                if let Some(poster) = poster_url {
-                    self.remove_file_if_in_vault_assets(poster);
+    fn finish_deletion(
+        &self,
+        tx: rusqlite::Transaction<'_>,
+        rows: Vec<(String, Option<String>)>,
+    ) -> Result<DeleteResult> {
+        let deleted = rows.len();
+        let mut files = HashSet::new();
+        for (path, poster) in rows {
+            files.insert(path);
+            files.extend(poster);
+        }
+        // A restored vault can contain multiple references to one file.
+        if !files.is_empty() {
+            let mut remaining = tx.prepare("SELECT file_path, poster_url FROM assets")?;
+            let mut refs = remaining.query([])?;
+            while let Some(row) = refs.next()? {
+                files.remove(&row.get::<_, String>(0)?);
+                if let Some(poster) = row.get::<_, Option<String>>(1)? {
+                    files.remove(&poster);
                 }
             }
         }
-        Ok(deleted)
+        // Filesystem changes cannot be rolled back if the SQLite commit fails.
+        tx.commit()?;
+        let mut cleanup_errors = Vec::new();
+        for raw_path in files {
+            if raw_path.is_empty() || raw_path.contains("://") || raw_path.starts_with("data:") {
+                continue;
+            }
+            let candidate = self.resolve_vault_path(&raw_path);
+            if matches!(candidate.try_exists(), Ok(false)) {
+                continue;
+            }
+            match self.resolve_vault_asset_strict(&raw_path) {
+                Ok(file) => {
+                    if let Err(error) = fs::remove_file(&file) {
+                        cleanup_errors.push(format!("{}: {error}", candidate.display()));
+                    }
+                }
+                Err(error) => cleanup_errors.push(format!("{raw_path}: {error}")),
+            }
+        }
+        Ok(DeleteResult {
+            deleted,
+            cleanup_errors,
+        })
     }
 
     pub fn set_theme(&mut self, theme: &str) -> Result<()> {
@@ -1427,31 +1469,16 @@ impl VaultDb {
             .ok()?;
         self.resolve_vault_asset_strict(&raw).ok()
     }
+}
 
-    pub fn write_sync_manifest_for_state(&self, state: &VaultState) -> std::result::Result<String, String> {
-        let mut portable = state.clone();
-        portable.recovery_notice = None;
-        for asset in &mut portable.assets {
-            asset.file_path = self.normalize_to_vault_relative(&asset.file_path);
-            if let Some(poster) = &asset.poster_url {
-                asset.poster_url = Some(self.normalize_to_vault_relative(poster));
-            }
-        }
-        let manifest_path = self.vault_dir.join("linen-vault.json");
-        let tmp_path = self.vault_dir.join(".linen-vault.json.tmp");
-        let payload = serde_json::to_string_pretty(&portable).map_err(|e| e.to_string())?;
-        fs::write(&tmp_path, payload).map_err(|e| e.to_string())?;
-        fs::rename(&tmp_path, &manifest_path).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            e.to_string()
-        })?;
-        Ok(Local::now().format("%H:%M:%S").to_string())
+fn write_new_asset(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = fs::File::create_new(path)?;
+    if let Err(error) = file.write_all(bytes) {
+        let _ = fs::remove_file(path);
+        return Err(error);
     }
-
-    pub fn write_sync_manifest(&self) -> std::result::Result<String, String> {
-        let state = self.load_state().map_err(|e| e.to_string())?;
-        self.write_sync_manifest_for_state(&state)
-    }
+    Ok(())
 }
 
 fn detect_image_ext(bytes: &[u8]) -> &'static str {
@@ -1495,17 +1522,123 @@ pub fn default_vault_dir() -> PathBuf {
     PathBuf::from("./Linen Vault")
 }
 
-pub fn save_active_vault_dir(dir: &Path) {
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let config_file = home.join(".linen-vault-path");
-        fs::write(config_file, dir.to_string_lossy().as_bytes()).ok();
-    }
+pub fn save_active_vault_dir(dir: &Path) -> Result<(), String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("Home folder unavailable")?;
+    let path = dir.to_str().ok_or("Vault folder path must be valid UTF-8")?;
+    manifest::write_atomic(&home.join(".linen-vault-path"), path.as_bytes())
+        .map_err(|e| format!("Cannot save vault preference: {e}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::env;
+
+    #[test]
+    fn batch_changes_roll_back_before_any_files_are_removed() {
+        let tmp = env::temp_dir().join(format!("linen_batch_{}", Uuid::new_v4()));
+        let mut db = VaultDb::open(tmp.clone(), None).unwrap();
+        let source = tmp.join("sample.svg");
+        fs::write(&source, b"first").unwrap();
+        let (a, _) = db.import_file(&source, "").unwrap();
+        fs::write(&source, b"second").unwrap();
+        let (b, _) = db.import_file(&source, "").unwrap();
+        let change = |id: &str| -> AssetUpdatePayload {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "folder": "New", "trashed": true
+            }))
+            .unwrap()
+        };
+        assert!(db
+            .update_assets(&[change(&a.id), change("missing")])
+            .is_err());
+        let state = db.load_state().unwrap();
+        assert!(state
+            .assets
+            .iter()
+            .all(|a| a.folder.is_empty() && !a.trashed));
+
+        db.update_assets(&[change(&a.id), change(&b.id)]).unwrap();
+        let state = db.load_state().unwrap();
+        assert!(state.assets.iter().all(|a| a.folder == "New" && a.trashed));
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_second BEFORE DELETE ON assets
+             WHEN (SELECT count(*) FROM assets) = 1
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+            )
+            .unwrap();
+        let ids = [a.id.clone(), b.id.clone()];
+        assert!(db.delete_assets_permanently(&ids).is_err());
+        assert!(db.empty_trash().is_err());
+        assert_eq!(db.load_state().unwrap().assets.len(), 2);
+        assert!(Path::new(&a.file_path).is_file());
+        assert!(Path::new(&b.file_path).is_file());
+
+        db.conn.execute_batch("DROP TRIGGER fail_second").unwrap();
+        let result = db.delete_assets_permanently(&ids).unwrap();
+        assert_eq!(result.deleted, 2);
+        assert!(result.cleanup_errors.is_empty());
+        assert!(!Path::new(&a.file_path).exists());
+        assert!(!Path::new(&b.file_path).exists());
+        assert_eq!(db.delete_assets_permanently(&ids).unwrap().deleted, 0);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn deletion_preserves_shared_files_and_reports_cleanup_failures() {
+        let tmp = env::temp_dir().join(format!("linen_cleanup_{}", Uuid::new_v4()));
+        let mut db = VaultDb::open(tmp.clone(), None).unwrap();
+        let source = tmp.join("sample.svg");
+        fs::write(&source, b"first").unwrap();
+        let (a, _) = db.import_file(&source, "").unwrap();
+        fs::write(&source, b"second").unwrap();
+        let (b, _) = db.import_file(&source, "").unwrap();
+        db.conn
+            .execute(
+                "UPDATE assets SET poster_url = (SELECT file_path FROM assets WHERE id = ?1)
+             WHERE id = ?2",
+                params![a.id, b.id],
+            )
+            .unwrap();
+        db.delete_asset_permanently(&a.id).unwrap();
+        assert!(Path::new(&a.file_path).exists());
+        db.conn
+            .execute(
+                "UPDATE assets SET file_path = 'sample.svg', trashed = 1 WHERE id = ?1",
+                [&b.id],
+            )
+            .unwrap();
+        let result = db.empty_trash().unwrap();
+        assert_eq!(result.deleted, 1);
+        assert_eq!(result.cleanup_errors.len(), 1);
+        assert!(source.exists());
+        assert!(!Path::new(&a.file_path).exists());
+        assert!(db.load_state().unwrap().assets.is_empty());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn failed_tag_insert_rolls_back_the_whole_import() {
+        let tmp = env::temp_dir().join(format!("linen_tags_{}", Uuid::new_v4()));
+        let mut db = VaultDb::open(tmp.clone(), None).unwrap();
+        let source = tmp.join("sample.svg");
+        fs::write(&source, b"sample").unwrap();
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_tag BEFORE INSERT ON asset_tags
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+            )
+            .unwrap();
+        assert!(db.import_file(&source, "Tags").is_err());
+        assert!(db.load_state().unwrap().assets.is_empty());
+        assert_eq!(fs::read_dir(tmp.join("assets")).unwrap().count(), 0);
+        db.conn.execute_batch("DROP TRIGGER fail_tag").unwrap();
+        let (asset, duplicate) = db.import_file(&source, "Tags").unwrap();
+        assert!(!duplicate);
+        assert_eq!(asset.tags, ["Tags"]);
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn seeds_and_persists_tags_and_updates() {
@@ -1606,7 +1739,7 @@ mod tests {
         })
         .expect("trash asset");
         let emptied = db.empty_trash().expect("empty trash");
-        assert_eq!(emptied, 1);
+        assert_eq!(emptied.deleted, 1);
 
         db.write_sync_manifest().expect("write manifest");
         assert!(tmp.join("linen-vault.json").exists());
@@ -1626,7 +1759,8 @@ mod tests {
         let (vid, dup) = db
             .import_bytes(ImportBytesRequest {
                 bytes: b"fake-mp4-bytes",
-                orig_name: "clip.mp4",
+                // This source name used to collide with the generated poster.
+                orig_name: "poster.jpg",
                 ext_upper: "MP4",
                 custom_title: Some("Motion Clip"),
                 custom_notes: None,
@@ -1646,7 +1780,10 @@ mod tests {
         assert!(vid.tags.contains(&"Loop".to_string()));
         let poster_path = PathBuf::from(vid.poster_url.as_ref().expect("poster persisted"));
         assert!(poster_path.exists());
-        assert!(poster_path.to_string_lossy().ends_with("_poster.jpg"));
+        assert_eq!(fs::read(&poster_path).unwrap(), [0xFF, 0xD8, 0xFF, 0xE0]);
+        assert_eq!(fs::read(&vid.file_path).unwrap(), b"fake-mp4-bytes");
+        assert!(write_new_asset(&poster_path, b"replacement").is_err());
+        assert_eq!(fs::read(&poster_path).unwrap(), [0xFF, 0xD8, 0xFF, 0xE0]);
 
         // Permanent delete removes both media and poster file
         db.delete_asset_permanently(&vid.id).expect("delete video");
@@ -1656,11 +1793,18 @@ mod tests {
         // Local import_file deduplicates by sha256 and sets VIDEO duration
         let sample_video = tmp.join("local-demo.mp4");
         fs::write(&sample_video, b"local-video-payload").expect("write sample video");
-        let first_local = db.import_file(&sample_video, "Motion Clips").expect("import local");
+        let (first_local, first_duplicate) = db
+            .import_file(&sample_video, "Motion Clips")
+            .expect("import local");
+        assert!(!first_duplicate);
         assert_eq!(first_local.duration.as_deref(), Some("VIDEO"));
         assert!(first_local.tags.contains(&"Motion Clips".to_string()));
-        let second_local = db.import_file(&sample_video, "Motion Clips").expect("dedup local");
+        let (second_local, second_duplicate) = db
+            .import_file(&sample_video, "Motion Clips")
+            .expect("dedup local");
+        assert!(second_duplicate);
         assert_eq!(first_local.id, second_local.id);
+        assert_eq!(first_local.tags, second_local.tags);
 
         // Delete a seeded asset whose copied file lives inside vault_dir/assets
         let seeded_copy = tmp.join("assets").join("editorial_01.jpg");

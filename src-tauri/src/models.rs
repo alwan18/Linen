@@ -43,6 +43,8 @@ pub struct Collection {
 #[serde(rename_all = "camelCase")]
 pub struct SyncInfo {
     pub vault_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vault_session: String,
     pub last_synced_label: String,
     pub total_assets: usize,
 }

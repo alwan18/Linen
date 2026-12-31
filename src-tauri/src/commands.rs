@@ -1,4 +1,4 @@
-use crate::db::{save_active_vault_dir, ImportBytesRequest, VaultDb};
+use crate::db::{save_active_vault_dir, DeleteResult, ImportBytesRequest, VaultDb};
 use crate::ingest::{curl_download_bytes, is_safe_public_http_url, resolve_media_url};
 use crate::models::{Asset, AssetUpdatePayload, Collection, McpConfigInfo, SyncInfo, VaultState};
 use serde::Serialize;
@@ -9,9 +9,33 @@ use tauri::{AppHandle, Manager, State};
 
 const MAX_CLIPBOARD_DECODED_BYTES: usize = 40 * 1024 * 1024;
 const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
-    "app", "command", "workflow", "scpt", "scptd", "applescript", "sh", "bash", "zsh", "csh",
-    "pkg", "mpkg", "dmg", "action", "terminal", "tool", "exec", "bin", "jar", "jnlp", "inetloc",
-    "webloc", "exe", "bat", "cmd", "msi", "ps1",
+    "app",
+    "command",
+    "workflow",
+    "scpt",
+    "scptd",
+    "applescript",
+    "sh",
+    "bash",
+    "zsh",
+    "csh",
+    "pkg",
+    "mpkg",
+    "dmg",
+    "action",
+    "terminal",
+    "tool",
+    "exec",
+    "bin",
+    "jar",
+    "jnlp",
+    "inetloc",
+    "webloc",
+    "exe",
+    "bat",
+    "cmd",
+    "msi",
+    "ps1",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -23,11 +47,7 @@ pub struct IngestResult {
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
-    let clean = input
-        .split(',')
-        .next_back()
-        .unwrap_or(input)
-        .as_bytes();
+    let clean = input.split(',').next_back().unwrap_or(input).as_bytes();
     let estimated = clean.len() * 3 / 4;
     if estimated > MAX_CLIPBOARD_DECODED_BYTES {
         return Err("Clipboard payload exceeds 40 MB limit".into());
@@ -63,9 +83,57 @@ pub struct AppState {
     pub recovery_notice: Mutex<Option<String>>,
 }
 
+impl AppState {
+    // Validate after taking the same lock that protects the write. An import
+    // can finish downloading after the user has switched vaults, even A → B → A.
+    fn active_db(&self, session: &str) -> Result<std::sync::MutexGuard<'_, VaultDb>, String> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| "Vault lock poisoned".to_string())?;
+        if db.vault_session != session {
+            return Err("The active vault changed. Please retry in the intended vault.".into());
+        }
+        Ok(db)
+    }
+}
+
+// SQLite has committed when the export starts. A failed export must never
+// cause the caller to roll back a successful mutation in the gallery.
+#[derive(Serialize)]
+pub struct Saved<T> {
+    value: T,
+    sync: Option<Result<SyncInfo, String>>,
+}
+
+fn saved<T>(db: &VaultDb, value: T) -> Saved<T> {
+    Saved {
+        value,
+        sync: Some(db.write_sync_manifest()),
+    }
+}
+
+// A duplicate or failed import leaves the previous export status intact.
+fn import_result<T>(db: &VaultDb, value: T, changed: bool) -> Saved<T> {
+    if changed {
+        saved(db, value)
+    } else {
+        Saved { value, sync: None }
+    }
+}
+
+#[derive(Serialize, Default)]
+pub struct FileImports {
+    results: Vec<IngestResult>,
+    errors: Vec<String>,
+}
+
 #[tauri::command]
 pub fn get_vault_state(state: State<'_, AppState>) -> Result<VaultState, String> {
-    let db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "Vault lock poisoned".to_string())?;
     let mut vault_state = db.load_state().map_err(|e| e.to_string())?;
     if let Ok(notice) = state.recovery_notice.lock() {
         vault_state.recovery_notice = notice.clone();
@@ -77,19 +145,25 @@ pub fn get_vault_state(state: State<'_, AppState>) -> Result<VaultState, String>
 pub fn import_files(
     paths: Vec<String>,
     folder: Option<String>,
+    vault_session: String,
     state: State<'_, AppState>,
-) -> Result<Vec<Asset>, String> {
-    let mut db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
-    let target_folder = folder.unwrap_or_default();
-    let mut imported = Vec::new();
+) -> Result<Saved<FileImports>, String> {
+    let mut db = state.active_db(&vault_session)?;
+    let target = folder.unwrap_or_default();
+    let mut batch = FileImports::default();
     for raw in paths {
-        let p = PathBuf::from(raw);
-        if p.is_file() {
-            imported.push(db.import_file(&p, &target_folder)?);
+        let path = Path::new(&raw);
+        match db.import_file(path, &target) {
+            Ok((asset, duplicate)) => batch.results.push(IngestResult {
+                asset,
+                duplicate,
+                source_site: "File".into(),
+            }),
+            Err(err) => batch.errors.push(format!("{}: {err}", path.display())),
         }
     }
-    db.write_sync_manifest().ok();
-    Ok(imported)
+    let changed = batch.results.iter().any(|result| !result.duplicate);
+    Ok(import_result(&db, batch, changed))
 }
 
 #[tauri::command]
@@ -97,8 +171,9 @@ pub async fn import_from_url(
     url: String,
     folder: Option<String>,
     tags: Option<Vec<String>>,
+    vault_session: String,
     state: State<'_, AppState>,
-) -> Result<IngestResult, String> {
+) -> Result<Saved<IngestResult>, String> {
     // Perform blocking network resolution & download off the Tokio worker and DB lock
     let url_for_task = url.clone();
     let (resolved, bytes, poster_bytes) = tauri::async_runtime::spawn_blocking(move || {
@@ -108,7 +183,8 @@ pub async fn import_from_url(
         } else {
             30 * 1024 * 1024
         };
-        let bytes = curl_download_bytes(&resolved.media_url, Some(&resolved.source_url), max_bytes)?;
+        let bytes =
+            curl_download_bytes(&resolved.media_url, Some(&resolved.source_url), max_bytes)?;
         let poster_bytes = match &resolved.poster_url {
             Some(p_url) if is_safe_public_http_url(p_url) => {
                 curl_download_bytes(p_url, Some(&resolved.source_url), 8 * 1024 * 1024).ok()
@@ -139,7 +215,7 @@ pub async fn import_from_url(
     let all_tags = tags.unwrap_or_default();
 
     let target_folder = folder.unwrap_or_default();
-    let mut db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
+    let mut db = state.active_db(&vault_session)?;
     let (asset, duplicate) = db.import_bytes(ImportBytesRequest {
         bytes: &bytes,
         orig_name: &filename,
@@ -154,14 +230,15 @@ pub async fn import_from_url(
         height_hint: resolved.height,
         duration_hint: resolved.duration.as_deref(),
     })?;
-    if !duplicate {
-        db.write_sync_manifest().ok();
-    }
-    Ok(IngestResult {
-        asset,
-        duplicate,
-        source_site: resolved.source_site,
-    })
+    Ok(import_result(
+        &db,
+        IngestResult {
+            asset,
+            duplicate,
+            source_site: resolved.source_site,
+        },
+        !duplicate,
+    ))
 }
 
 fn title_from_clipboard_filename(filename: &str) -> String {
@@ -169,7 +246,9 @@ fn title_from_clipboard_filename(filename: &str) -> String {
     if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("image.png")
         || trimmed.eq_ignore_ascii_case("clipboard-capture.png")
-        || trimmed.to_ascii_lowercase().starts_with("clipboard-capture.")
+        || trimmed
+            .to_ascii_lowercase()
+            .starts_with("clipboard-capture.")
     {
         return "Clipboard capture".into();
     }
@@ -191,8 +270,9 @@ pub fn import_clipboard_image(
     base64_data: String,
     filename: Option<String>,
     folder: Option<String>,
+    vault_session: String,
     state: State<'_, AppState>,
-) -> Result<IngestResult, String> {
+) -> Result<Saved<IngestResult>, String> {
     let bytes = decode_base64(&base64_data)?;
     if bytes.is_empty() {
         return Err("Clipboard image is empty".into());
@@ -210,7 +290,7 @@ pub fn import_clipboard_image(
         .unwrap_or("PNG")
         .to_uppercase();
     let target_folder = folder.unwrap_or_default();
-    let mut db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
+    let mut db = state.active_db(&vault_session)?;
     let (asset, duplicate) = db.import_bytes(ImportBytesRequest {
         bytes: &bytes,
         orig_name: &name,
@@ -225,43 +305,50 @@ pub fn import_clipboard_image(
         height_hint: None,
         duration_hint: None,
     })?;
-    if !duplicate {
-        db.write_sync_manifest().ok();
-    }
-    Ok(IngestResult {
-        asset,
-        duplicate,
-        source_site: "Clipboard".into(),
-    })
+    Ok(import_result(
+        &db,
+        IngestResult {
+            asset,
+            duplicate,
+            source_site: "Clipboard".into(),
+        },
+        !duplicate,
+    ))
 }
 
 #[tauri::command]
-pub fn update_asset(
-    payload: AssetUpdatePayload,
+pub fn update_assets(
+    payloads: Vec<AssetUpdatePayload>,
+    vault_session: String,
     state: State<'_, AppState>,
-) -> Result<(), String> {
-    let mut db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
-    db.update_asset(&payload).map_err(|e| e.to_string())
+) -> Result<Saved<()>, String> {
+    let mut db = state.active_db(&vault_session)?;
+    db.update_assets(&payloads).map_err(|e| e.to_string())?;
+    Ok(saved(&db, ()))
 }
 
 #[tauri::command]
 pub fn add_tag(
     asset_id: String,
     tag: String,
+    vault_session: String,
     state: State<'_, AppState>,
-) -> Result<Vec<String>, String> {
-    let mut db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
-    db.add_tag(&asset_id, &tag).map_err(|e| e.to_string())
+) -> Result<Saved<Vec<String>>, String> {
+    let mut db = state.active_db(&vault_session)?;
+    let value = db.add_tag(&asset_id, &tag).map_err(|e| e.to_string())?;
+    Ok(saved(&db, value))
 }
 
 #[tauri::command]
 pub fn remove_tag(
     asset_id: String,
     tag: String,
+    vault_session: String,
     state: State<'_, AppState>,
-) -> Result<Vec<String>, String> {
-    let mut db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
-    db.remove_tag(&asset_id, &tag).map_err(|e| e.to_string())
+) -> Result<Saved<Vec<String>>, String> {
+    let mut db = state.active_db(&vault_session)?;
+    let value = db.remove_tag(&asset_id, &tag).map_err(|e| e.to_string())?;
+    Ok(saved(&db, value))
 }
 
 #[tauri::command]
@@ -269,106 +356,140 @@ pub fn create_collection(
     name: String,
     parent: Option<String>,
     icon: Option<String>,
+    vault_session: String,
     state: State<'_, AppState>,
-) -> Result<Collection, String> {
-    let mut db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
-    db.create_collection(&name, parent, icon)
-        .map_err(|e| e.to_string())
+) -> Result<Saved<Collection>, String> {
+    let mut db = state.active_db(&vault_session)?;
+    let value = db
+        .create_collection(&name, parent, icon)
+        .map_err(|e| e.to_string())?;
+    Ok(saved(&db, value))
 }
 
 #[tauri::command]
 pub fn rename_collection(
     id: String,
     new_name: String,
+    vault_session: String,
     state: State<'_, AppState>,
-) -> Result<Collection, String> {
-    let mut db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
-    db.rename_collection(&id, &new_name)
-        .map_err(|e| e.to_string())
+) -> Result<Saved<Collection>, String> {
+    let mut db = state.active_db(&vault_session)?;
+    let value = db
+        .rename_collection(&id, &new_name)
+        .map_err(|e| e.to_string())?;
+    Ok(saved(&db, value))
 }
 
 #[tauri::command]
 pub fn update_collection_icon(
     id: String,
     icon: String,
+    vault_session: String,
     state: State<'_, AppState>,
-) -> Result<Collection, String> {
-    let mut db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
-    db.update_collection_icon(&id, &icon)
-        .map_err(|e| e.to_string())
+) -> Result<Saved<Collection>, String> {
+    let mut db = state.active_db(&vault_session)?;
+    let value = db
+        .update_collection_icon(&id, &icon)
+        .map_err(|e| e.to_string())?;
+    Ok(saved(&db, value))
 }
 
 #[tauri::command]
-pub fn delete_collection(id: String, state: State<'_, AppState>) -> Result<(), String> {
-    let mut db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
-    db.delete_collection(&id).map_err(|e| e.to_string())
+pub fn delete_collection(
+    id: String,
+    vault_session: String,
+    state: State<'_, AppState>,
+) -> Result<Saved<()>, String> {
+    let mut db = state.active_db(&vault_session)?;
+    db.delete_collection(&id).map_err(|e| e.to_string())?;
+    Ok(saved(&db, ()))
 }
 
 #[tauri::command]
 pub fn reorder_collections(
     ordered_ids: Vec<String>,
+    vault_session: String,
     state: State<'_, AppState>,
-) -> Result<(), String> {
-    let mut db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
+) -> Result<Saved<()>, String> {
+    let mut db = state.active_db(&vault_session)?;
     db.reorder_collections(&ordered_ids)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(saved(&db, ()))
 }
 
 #[tauri::command]
-pub fn delete_asset_permanently(
-    asset_id: String,
+pub fn delete_assets_permanently(
+    asset_ids: Vec<String>,
+    vault_session: String,
+    state: State<'_, AppState>,
+) -> Result<Saved<DeleteResult>, String> {
+    let mut db = state.active_db(&vault_session)?;
+    let value = db
+        .delete_assets_permanently(&asset_ids)
+        .map_err(|e| e.to_string())?;
+    Ok(saved(&db, value))
+}
+
+#[tauri::command]
+pub fn empty_trash(
+    vault_session: String,
+    state: State<'_, AppState>,
+) -> Result<Saved<DeleteResult>, String> {
+    let mut db = state.active_db(&vault_session)?;
+    let value = db.empty_trash().map_err(|e| e.to_string())?;
+    Ok(saved(&db, value))
+}
+
+#[tauri::command]
+pub fn set_theme(
+    theme: String,
+    vault_session: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let mut db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
-    db.delete_asset_permanently(&asset_id)
+    state
+        .active_db(&vault_session)?
+        .set_theme(&theme)
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn empty_trash(state: State<'_, AppState>) -> Result<usize, String> {
-    let mut db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
-    db.empty_trash().map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn set_theme(theme: String, state: State<'_, AppState>) -> Result<(), String> {
-    let mut db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
-    db.set_theme(&theme).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn sync_vault_now(state: State<'_, AppState>) -> Result<SyncInfo, String> {
-    let db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
-    let full = db.load_state().map_err(|e| e.to_string())?;
-    db.write_sync_manifest_for_state(&full)?;
-    Ok(full.sync)
+pub fn sync_vault_now(
+    vault_session: String,
+    state: State<'_, AppState>,
+) -> Result<SyncInfo, String> {
+    state.active_db(&vault_session)?.write_sync_manifest()
 }
 
 #[tauri::command]
 pub fn switch_vault_folder(
     path: String,
+    vault_session: String,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<VaultState, String> {
+    let mut guard = state.active_db(&vault_session)?;
     let new_dir = PathBuf::from(path);
-    let mut guard = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
-    let seed_dir = guard.seed_dir.clone();
-    let new_db = VaultDb::open(new_dir.clone(), seed_dir).map_err(|e| e.to_string())?;
-    let assets_dir = new_db.vault_dir.join("assets");
-    let _ = app.asset_protocol_scope().allow_directory(&assets_dir, true);
-    save_active_vault_dir(&new_dir);
+    let new_db =
+        VaultDb::open(new_dir.clone(), guard.seed_dir.clone()).map_err(|e| e.to_string())?;
+    let next = new_db.load_state().map_err(|e| e.to_string())?;
+    app.asset_protocol_scope()
+        .allow_directory(new_dir.join("assets"), true)
+        .map_err(|e| e.to_string())?;
+    save_active_vault_dir(&new_dir)?;
     *guard = new_db;
-    guard.write_sync_manifest().ok();
     if let Ok(mut notice) = state.recovery_notice.lock() {
         *notice = None;
     }
-    guard.load_state().map_err(|e| e.to_string())
+    Ok(next)
 }
 
 #[tauri::command]
 pub fn copy_file_to_clipboard(asset_id: String, state: State<'_, AppState>) -> Result<(), String> {
     let path = {
-        let db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "Vault lock poisoned".to_string())?;
         db.get_asset_path(&asset_id)
             .ok_or_else(|| "Asset not found in vault".to_string())?
     };
@@ -402,7 +523,10 @@ pub fn copy_file_to_clipboard(asset_id: String, state: State<'_, AppState>) -> R
 #[tauri::command]
 pub fn open_asset_in_app(asset_id: String, state: State<'_, AppState>) -> Result<(), String> {
     let path = {
-        let db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "Vault lock poisoned".to_string())?;
         db.get_asset_path(&asset_id)
             .ok_or_else(|| "Asset not found in vault".to_string())?
     };
@@ -461,7 +585,10 @@ pub fn reveal_assets_in_finder(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let existing: Vec<PathBuf> = {
-        let db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "Vault lock poisoned".to_string())?;
         asset_ids
             .iter()
             .filter_map(|id| db.get_asset_path(id))
@@ -491,9 +618,28 @@ pub fn reveal_asset_in_finder(asset_id: String, state: State<'_, AppState>) -> R
     reveal_assets_in_finder(vec![asset_id], state)
 }
 
+fn is_mcp_executable(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    true
+}
+
 #[tauri::command]
 pub fn get_mcp_config(state: State<'_, AppState>) -> Result<McpConfigInfo, String> {
-    let db = state.db.lock().map_err(|_| "Vault lock poisoned".to_string())?;
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "Vault lock poisoned".to_string())?;
     let vault_path = db.vault_dir.to_string_lossy().to_string();
 
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -515,18 +661,22 @@ pub fn get_mcp_config(state: State<'_, AppState>) -> Result<McpConfigInfo, Strin
     #[cfg(debug_assertions)]
     {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        candidates.push(manifest_dir.join("target").join("release").join("linen-mcp"));
+        candidates.push(
+            manifest_dir
+                .join("target")
+                .join("release")
+                .join("linen-mcp"),
+        );
         candidates.push(manifest_dir.join("target").join("debug").join("linen-mcp"));
     }
 
-    candidates.push(PathBuf::from("/Applications/Linen.app/Contents/MacOS/linen-mcp"));
+    candidates.push(PathBuf::from(
+        "/Applications/Linen.app/Contents/MacOS/linen-mcp",
+    ));
 
-    let chosen = candidates
-        .iter()
-        .find(|p| p.exists())
-        .cloned()
-        .unwrap_or_else(|| PathBuf::from("/Applications/Linen.app/Contents/MacOS/linen-mcp"));
-    let binary_built = chosen.exists();
+    let chosen = candidates.iter().find(|p| is_mcp_executable(p));
+    let binary_built = chosen.is_some();
+    let chosen = chosen.unwrap_or(&candidates[0]);
     let binary_path = chosen.to_string_lossy().to_string();
 
     let config_val = serde_json::json!({
@@ -547,4 +697,89 @@ pub fn get_mcp_config(state: State<'_, AppState>) -> Result<McpConfigInfo, Strin
         binary_built,
         warning,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_requires_an_executable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("linen_mcp_{}", uuid::Uuid::new_v4()));
+        let path = root.join("linen-mcp");
+        std::fs::create_dir(&root).unwrap();
+        assert!(!is_mcp_executable(&root));
+        assert!(!is_mcp_executable(&path));
+        std::fs::write(&path, b"fixture").unwrap();
+        assert!(!is_mcp_executable(&path));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_mcp_executable(&path));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn export_status_preserves_committed_results_and_tracks_empty_trash() {
+        let root = std::env::temp_dir().join(format!("linen_export_{}", uuid::Uuid::new_v4()));
+        let mut db = VaultDb::open(root.clone(), None).unwrap();
+        let input = root.join("sample.svg");
+        let manifest = root.join("linen-vault.json");
+        std::fs::write(&input, b"<svg/>").unwrap();
+        let (asset, _) = db.import_file(&input, "").unwrap();
+        std::fs::create_dir(&manifest).unwrap();
+        let response = serde_json::to_value(saved(&db, &asset)).unwrap();
+        assert_eq!(response["value"]["id"], asset.id);
+        assert!(response["sync"]["Err"].is_string());
+        assert_eq!(db.load_state().unwrap().sync.last_synced_label, "Pending");
+        std::fs::remove_dir(&manifest).unwrap();
+        let (_, duplicate) = db.import_file(&input, "").unwrap();
+        assert!(import_result(&db, (), !duplicate).sync.is_none());
+        assert!(!manifest.exists());
+        assert_eq!(db.write_sync_manifest().unwrap().total_assets, 1);
+
+        let change = serde_json::from_value(serde_json::json!({
+            "id": asset.id, "trashed": true
+        }))
+        .unwrap();
+        db.update_assets(&[change]).unwrap();
+        assert_eq!(saved(&db, ()).sync.unwrap().unwrap().total_assets, 0);
+        let deleted = db.empty_trash().unwrap();
+        let response = serde_json::to_value(saved(&db, deleted)).unwrap();
+        assert_eq!(response["value"]["deleted"], 1);
+        assert_eq!(response["sync"]["Ok"]["totalAssets"], 0);
+        let export: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+        assert_eq!(export["assets"], serde_json::json!([]));
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_session_cannot_delete_after_switch_or_reopen() {
+        let root = std::env::temp_dir().join(format!("linen_switch_{}", uuid::Uuid::new_v4()));
+        let a = root.join("A");
+        let b = root.join("B");
+        let mut original = VaultDb::open(a.clone(), None).unwrap();
+        let input = root.join("sample.svg");
+        std::fs::write(&input, b"<svg/>").unwrap();
+        let (asset, _) = original.import_file(&input, "").unwrap();
+        let session = original.vault_session.clone();
+        let state = AppState {
+            db: Mutex::new(original),
+            recovery_notice: Mutex::new(None),
+        };
+        assert!(state.active_db(&session).is_ok());
+        *state.db.lock().unwrap() = VaultDb::open(b, None).unwrap();
+        assert!(state.active_db(&session).is_err());
+        *state.db.lock().unwrap() = VaultDb::open(a, None).unwrap();
+        let stale_delete = state.active_db(&session).and_then(|mut db| {
+            db.delete_asset_permanently(&asset.id)
+                .map_err(|e| e.to_string())
+        });
+        assert!(stale_delete.is_err());
+        assert!(state.db.lock().unwrap().get_asset_path(&asset.id).is_some());
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

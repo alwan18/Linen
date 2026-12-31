@@ -1,8 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { PhIcon } from '../icons';
 import { useModalFocusTrap } from '../utils/focusTrap';
-import { vaultApi } from '../api/vault';
-import type { McpConfigInfo, SyncInfo } from '../types';
+import type { SyncInfo } from '../types';
 
 export interface WorkspaceProfile {
   workspaceName: string;
@@ -16,7 +15,7 @@ interface VaultSheetProps {
   onClose: () => void;
   onSyncNow: () => void;
   onChooseCustomFolder: () => void;
-  onCopyText?: (text: string, label: string) => void;
+  onOpenMcp: () => void;
 }
 
 function cropAvatarToDataUrl(file: File, size = 256): Promise<string> {
@@ -63,45 +62,13 @@ export function VaultSheet({
   onClose,
   onSyncNow,
   onChooseCustomFolder,
-  onCopyText,
+  onOpenMcp,
 }: VaultSheetProps) {
   const sheetRef = useRef<HTMLDivElement>(null);
   const avatarInputRef = useRef<HTMLInputElement>(null);
   const [nameDraft, setNameDraft] = useState(profile.workspaceName);
   const [uploadError, setUploadError] = useState<string | null>(null);
-  const [mcpConfig, setMcpConfig] = useState<McpConfigInfo | null>(null);
-  const [mcpExpanded, setMcpExpanded] = useState(false);
-  const [mcpCopied, setMcpCopied] = useState(false);
-  const copiedTimerRef = useRef<number | null>(null);
   useModalFocusTrap(sheetRef, true);
-
-  useEffect(() => {
-    let cancelled = false;
-    vaultApi
-      .getMcpConfig(sync.vaultPath)
-      .then((info) => {
-        if (!cancelled) setMcpConfig(info);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-      if (copiedTimerRef.current !== null) {
-        window.clearTimeout(copiedTimerRef.current);
-      }
-    };
-  }, [sync.vaultPath]);
-
-  const handleCopyMcpConfig = () => {
-    if (!mcpConfig) return;
-    if (onCopyText) {
-      onCopyText(mcpConfig.configJson, 'MCP config');
-    } else {
-      vaultApi.copyText(mcpConfig.configJson).catch(() => {});
-    }
-    setMcpCopied(true);
-    if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-    copiedTimerRef.current = window.setTimeout(() => setMcpCopied(false), 1800);
-  };
 
   useEffect(() => {
     setNameDraft(profile.workspaceName);
@@ -290,53 +257,29 @@ export function VaultSheet({
           <div className="group-hairline" />
           <div className="spec-row">
             <span className="spec-key">Library</span>
-            <span className="spec-val">{sync.totalAssets} items · Synced {sync.lastSyncedLabel}</span>
+            <span className="spec-val">{sync.totalAssets} {sync.totalAssets === 1 ? 'item' : 'items'}</span>
+          </div>
+          <div className="group-hairline" />
+          <div className="spec-row">
+            <span className="spec-key">Manifest export</span>
+            <span className="spec-val">{sync.lastSyncedLabel}</span>
           </div>
         </div>
 
-        <div className="sheet-surface-card">
-          <div className="mcp-card-head">
-            <div className="mcp-card-title-row">
-              <span className="spec-key">AI &amp; MCP</span>
-              <span className="mcp-status-pill">Read-only stdio</span>
-            </div>
-            <div className="mcp-card-actions">
-              <button
-                type="button"
-                className="profile-mini-btn is-subtle"
-                onClick={() => setMcpExpanded((prev) => !prev)}
-                disabled={!mcpConfig}
-              >
-                {mcpExpanded ? 'Hide JSON' : 'Show JSON'}
-              </button>
-              <button
-                type="button"
-                className="profile-mini-btn"
-                onClick={handleCopyMcpConfig}
-                disabled={!mcpConfig}
-              >
-                <PhIcon name={mcpCopied ? 'check' : 'copy'} size={12} />
-                <span>{mcpCopied ? 'Copied' : 'Copy Config'}</span>
-              </button>
-            </div>
-          </div>
-          <p className="mcp-card-desc">
-            Lets Antigravity, Claude, and Cursor read assets, collections, colors, and images from your vault.
-          </p>
-          {mcpConfig?.warning && (
-            <div className="mcp-card-warn">{mcpConfig.warning}</div>
-          )}
-          {mcpConfig && !mcpConfig.binaryBuilt && (
-            <div className="mcp-card-warn">
-              MCP server binary was not found alongside Linen.app. Move Linen.app into <code>/Applications</code> or build from source.
-            </div>
-          )}
-          {mcpExpanded && mcpConfig && (
-            <pre className="mcp-config-code" aria-label="MCP server JSON configuration">
-              {mcpConfig.configJson}
-            </pre>
-          )}
-        </div>
+        <button
+          type="button"
+          className="sheet-surface-card mcp-settings-link pressable"
+          onClick={() => {
+            commitWorkspaceName();
+            onOpenMcp();
+          }}
+        >
+          <span>
+            <span className="mcp-settings-title">AI &amp; MCP</span>
+            <span className="sheet-sub">Connect an agent to your vault</span>
+          </span>
+          <PhIcon name="caret-right" size={16} />
+        </button>
 
         <div className="sheet-actions">
           <button type="button" className="cta-btn cta-secondary pressable" onClick={onChooseCustomFolder}>

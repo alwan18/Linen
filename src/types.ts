@@ -34,6 +34,7 @@ export interface Collection {
 }
 
 export interface SyncInfo {
+  vaultSession: string;
   vaultPath: string;
   lastSyncedLabel: string;
   totalAssets: number;

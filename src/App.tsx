@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { isTauriRuntime, resolveAssetPoster, resolveAssetSrc, vaultApi } from './api/vault';
+import { isTauriRuntime, resolveAssetPoster, resolveAssetSrc, vaultApi, VaultSession, type FileImports } from './api/vault';
+import { useAssetActions } from './useAssetActions';
 import { AddUrlModal } from './components/AddUrlModal';
 import { AssetMedia, isVideoType } from './components/AssetMedia';
 import { CardActionMenu, triggerAssetDownload, type CardMenuAnchor } from './components/CardActionMenu';
@@ -13,10 +14,11 @@ import { FluidLightbox } from './components/FluidLightbox';
 import { InlineSearchBar } from './components/InlineSearchBar';
 import { ProfileMenu, type ThemeMode } from './components/ProfileMenu';
 import { VaultSheet, type WorkspaceProfile } from './components/VaultSheet';
+import { McpSheet } from './components/McpSheet';
 import { PhIcon } from './icons';
 import { prefersReducedMotion } from './physics';
 import { bestPaletteDistance, COLOR_MATCH_THRESHOLD } from './utils/color';
-import type { Asset, Collection, SyncInfo } from './types';
+import type { Asset, Collection, VaultState } from './types';
 
 const NAV_TOP = [
   { id: 'All Assets', icon: 'tray' },
@@ -48,25 +50,11 @@ function snapToGridScale(v: number): number {
   return best;
 }
 
-function revokeBlobUrls(items: Asset[]): void {
-  for (const asset of items) {
-    if (asset.seedUrl?.startsWith('blob:')) URL.revokeObjectURL(asset.seedUrl);
-    if (asset.filePath?.startsWith('blob:') && asset.filePath !== asset.seedUrl) {
-      URL.revokeObjectURL(asset.filePath);
-    }
-  }
-}
-
 interface ToastState {
   msg: string;
   icon: string;
   isError?: boolean;
   undo?: () => void;
-}
-
-interface UndoEntry {
-  label: string;
-  run: () => Promise<void> | void;
 }
 
 function getAssetAspectRatio(asset: Asset): string {
@@ -155,13 +143,62 @@ function extractUrlFromHtml(html: string): string | null {
 }
 
 export default function App() {
-  const [assets, setAssets] = useState<Asset[]>([]);
-  const [collections, setCollections] = useState<Collection[]>([]);
-  const [sync, setSync] = useState<SyncInfo>({
-    vaultPath: '~/Linen Vault',
-    lastSyncedLabel: '2s ago',
-    totalAssets: 0,
-  });
+  const [vault, setVault] = useState<VaultState | null>(null);
+  const [switched, setSwitched] = useState(false);
+  const switchVault = useCallback((next: VaultState) => {
+    setSwitched(true);
+    setVault(next);
+  }, []);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    vaultApi.loadState().then(
+      (state) => { if (!cancelled) setVault(state); },
+      () => { if (!cancelled) setFailed(true); }
+    );
+    return () => { cancelled = true; };
+  }, [attempt]);
+
+  if (!vault) {
+    if (!failed) return <div className="cmdk-layer" role="status">Opening Linen Vault…</div>;
+    return (
+      <div className="cmdk-layer" role="alert">
+        <div className="vault-sheet">
+          Could not load the vault.
+          <button className="profile-mini-btn" onClick={() => {
+            setFailed(false);
+            setAttempt((value) => value + 1);
+          }}>Retry</button>
+        </div>
+      </div>
+    );
+  }
+
+  // Remount all vault-local state together, including undo, selections and pending callbacks.
+  return <Workspace key={vault.sync.vaultSession} initial={vault} switched={switched} onSwitch={switchVault} />;
+}
+
+interface WorkspaceProps {
+  initial: VaultState;
+  switched: boolean;
+  onSwitch: (next: VaultState) => void;
+}
+
+function Workspace({ initial, switched, onSwitch }: WorkspaceProps) {
+  const [assets, setAssets] = useState(initial.assets);
+  const [collections, setCollections] = useState(initial.collections);
+  const [sync, setSync] = useState(initial.sync);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [session] = useState(() => new VaultSession(initial.sync.vaultSession, (status) => {
+    if ('Ok' in status) {
+      setSync(status.Ok);
+      setExportError(null);
+    } else {
+      setExportError(status.Err);
+    }
+  }));
   const [profile, setProfile] = useState<WorkspaceProfile>(() => {
     try {
       const raw = localStorage.getItem('linen-workspace-profile');
@@ -206,7 +243,7 @@ export default function App() {
   const [colorFilterHex, setColorFilterHex] = useState<string | null>(null);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
 
-  const [selectedId, setSelectedId] = useState('');
+  const [selectedId, setSelectedId] = useState(initial.assets[0]?.id ?? '');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [selectMode, setSelectMode] = useState(false);
   const [batchColTargetIds, setBatchColTargetIds] = useState<string[] | null>(null);
@@ -284,7 +321,23 @@ export default function App() {
     return [];
   });
   const [cmdkOpen, setCmdkOpen] = useState(false);
-  const [vaultSheetOpen, setVaultSheetOpen] = useState(false);
+  const [vaultPanel, setVaultPanel] = useState<'profile' | 'mcp' | null>(
+    () => window.location.hash === '#mcp' ? 'mcp' : null
+  );
+  useEffect(() => {
+    const openMcp = () => {
+      if (window.location.hash === '#mcp') setVaultPanel('mcp');
+      else setVaultPanel((panel) => panel === 'mcp' ? null : panel);
+    };
+    window.addEventListener('hashchange', openMcp);
+    return () => window.removeEventListener('hashchange', openMcp);
+  }, []);
+
+  useEffect(() => {
+    if (vaultPanel !== 'mcp' && window.location.hash === '#mcp') {
+      window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
+    }
+  }, [vaultPanel]);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [addUrlOpen, setAddUrlOpen] = useState(false);
   const [confirmState, setConfirmState] = useState<ConfirmDialogProps | null>(null);
@@ -308,15 +361,16 @@ export default function App() {
   const renameColInputRef = useRef<HTMLInputElement>(null);
   const [cardMenu, setCardMenu] = useState<CardMenuAnchor | null>(null);
   const [cardColMenu, setCardColMenu] = useState<CardCollectionMenuAnchor | null>(null);
-  const [hoveredVideoCardId, setHoveredVideoCardId] = useState<string | null>(null);
+  const [previewCard, setPreviewCard] = useState<HTMLElement | null>(null);
+  const stopPreview = useCallback(() => setPreviewCard(null), []);
   const [quickSaveFolder, setQuickSaveFolder] = useState<string>(() => {
     try {
       const saved = localStorage.getItem('linen-quick-save-folder');
-      if (saved) return saved;
+      if (saved && initial.collections.some((col) => col.name === saved)) return saved;
     } catch {
       // ignore storage errors
     }
-    return '';
+    return initial.collections[0]?.name ?? '';
   });
   const updateQuickSaveFolder = useCallback((folder: string) => {
     setQuickSaveFolder(folder);
@@ -339,7 +393,6 @@ export default function App() {
   const toastHoveredRef = useRef(false);
   const toastRemainingRef = useRef(0);
   const toastStartedAtRef = useRef(0);
-  const undoStackRef = useRef<UndoEntry[]>([]);
 
   const windowRef = useRef<HTMLDivElement>(null);
   const sidebarTopRef = useRef<HTMLDivElement>(null);
@@ -430,65 +483,13 @@ export default function App() {
     [scheduleToastDismiss]
   );
 
-  const pushUndo = useCallback((entry: UndoEntry) => {
-    undoStackRef.current = [...undoStackRef.current.slice(-19), entry];
-  }, []);
+  const { history: undoStackRef, triggerUndo, remember, finishImport, removeAssets, applyChanges, updateCollectionReferences } =
+    useAssetActions({ session, setAssets, setSelectedId, showToast });
 
-  const triggerUndo = useCallback(async () => {
-    const entry = undoStackRef.current.pop();
-    if (!entry) return;
-    try {
-      await entry.run();
-      showToast(`Undid ${entry.label}`, 'arrow-counter-clockwise');
-    } catch {
-      showToast(`Could not undo ${entry.label}`, 'x', { isError: true });
-    }
-  }, [showToast]);
-
-  // Load initial Vault state from Rust SQLite (or browser preview fallback)
   useEffect(() => {
-    vaultApi
-      .loadState()
-      .then((st) => {
-        setAssets(st.assets);
-        setCollections(st.collections);
-        setSync(st.sync);
-        setQuickSaveFolder((prev) => {
-          if (prev && st.collections.some((c) => c.name === prev)) return prev;
-          const fallback = st.collections[0]?.name || '';
-          try {
-            localStorage.setItem('linen-quick-save-folder', fallback);
-          } catch {
-            // ignore storage errors
-          }
-          return fallback;
-        });
-        const savedMode = (() => {
-          try {
-            return localStorage.getItem('linen-theme-mode');
-          } catch {
-            return null;
-          }
-        })();
-        if (savedMode === 'light' || savedMode === 'dark') {
-          setThemeMode(savedMode);
-          setTheme(savedMode);
-        } else {
-          const sysDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true;
-          setThemeMode('system');
-          setTheme(sysDark ? 'dark' : 'light');
-        }
-        if (st.assets.length > 0) {
-          setSelectedId(st.assets[0].id);
-        }
-        if (st.recoveryNotice) {
-          showToast(st.recoveryNotice, 'warning', { isError: true });
-        }
-      })
-      .catch(() => {
-        showToast('Failed to load Linen Vault', 'x', { isError: true });
-      });
-  }, [showToast]);
+    if (initial.recoveryNotice) showToast(initial.recoveryNotice, 'warning', { isError: true });
+    else if (switched) showToast('Switched Linen Vault folder', 'folder');
+  }, [initial.recoveryNotice, switched, showToast]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -501,7 +502,7 @@ export default function App() {
     const apply = (matches: boolean) => {
       const next = matches ? 'dark' : 'light';
       setTheme(next);
-      vaultApi.setTheme(next).catch(() => {});
+      session.setTheme(next).catch(() => {});
     };
     apply(mq.matches);
     const onChange = (e: MediaQueryListEvent) => apply(e.matches);
@@ -538,21 +539,8 @@ export default function App() {
           const currentFolder = activeFolderRef.current;
           const targetFolder = isNonCollectionView(currentFolder) ? '' : currentFolder;
           try {
-            const imported = await vaultApi.importPaths(event.payload.paths, targetFolder);
-            if (imported.length > 0) {
-              setAssets((prev) => [...imported, ...prev]);
-              setSelectedId(imported[0].id);
-              setSync((s) => ({
-                ...s,
-                totalAssets: s.totalAssets + imported.length,
-                lastSyncedLabel: 'Just now',
-              }));
-              const destLabel = targetFolder || 'Uncategorized';
-              showToast(
-                `Imported ${imported.length} ${imported.length === 1 ? 'asset' : 'assets'} into ${destLabel}`,
-                'cloud-check'
-              );
-            }
+            const batch = await session.importPaths(event.payload.paths, targetFolder);
+            if (!cancelled) finishImport(batch);
           } catch {
             showToast('Failed to import dropped files', 'x', { isError: true });
           }
@@ -567,7 +555,7 @@ export default function App() {
       cancelled = true;
       if (unlisten) unlisten();
     };
-  }, [inTauri, showToast]);
+  }, [inTauri, session, finishImport, showToast]);
 
   const filteredAssets = useMemo(() => {
     let list = assets.filter((a) => (activeFolder === 'Trash' ? a.trashed : !a.trashed));
@@ -886,7 +874,7 @@ export default function App() {
           : 'light'
         : mode;
     setTheme(resolved);
-    vaultApi.setTheme(resolved).catch(() => {});
+    session.setTheme(resolved).catch(() => {});
   }, []);
 
   const toggleTheme = useCallback(() => {
@@ -919,7 +907,7 @@ export default function App() {
       dimensions: nextDim,
     };
     if (nextDur) payload.duration = nextDur;
-    vaultApi.updateAsset(payload).catch(() => {});
+    session.updateAssets([payload]).catch(() => {});
   }, []);
 
   const handleCaptureUrls = useCallback(
@@ -934,114 +922,38 @@ export default function App() {
         'arrows-clockwise'
       );
 
-      const added: Asset[] = [];
-      let duplicateHit: Asset | null = null;
-      let lastSite = 'Web';
-      let lastError = '';
-
-      for (const url of cleanUrls) {
-        if (!inTauri) {
-          const existing = assets.find((a) => !a.trashed && a.url === url);
-          if (existing) {
-            duplicateHit = existing;
-            continue;
-          }
+      const batch: FileImports = { results: [], errors: [] };
+      for (const url of new Set(cleanUrls)) {
+        const existing = !inTauri && assets.find((a) => !a.trashed && a.url === url);
+        if (existing) {
+          batch.results.push({ asset: existing, duplicate: true, sourceSite: 'Web' });
+          continue;
         }
         try {
-          const res = await vaultApi.importFromUrl(url, targetFolder, extraTags);
-          lastSite = res.sourceSite || 'Web';
-          if (res.duplicate) {
-            duplicateHit = res.asset;
-          } else {
-            added.push(res.asset);
-          }
+          batch.results.push(await session.importFromUrl(url, targetFolder, extraTags));
         } catch (err) {
-          lastError = err instanceof Error ? err.message : 'Failed to capture URL';
+          batch.errors.push(err instanceof Error ? err.message : String(err));
         }
       }
-
-      if (added.length > 0) {
-        const addedIds = new Set(added.map((a) => a.id));
-        setAssets((prev) => [...added, ...prev.filter((a) => !addedIds.has(a.id))]);
-        setSelectedId(added[0].id);
-        setSync((s) => ({ ...s, totalAssets: s.totalAssets + added.length, lastSyncedLabel: 'Just now' }));
-        const undoFn = async () => {
-          setAssets((prev) => prev.filter((a) => !addedIds.has(a.id)));
-          setSync((s) => ({ ...s, totalAssets: Math.max(0, s.totalAssets - added.length) }));
-          revokeBlobUrls(added);
-          if (inTauri) {
-            await Promise.all(added.map((a) => vaultApi.deleteAssetPermanently(a.id)));
-          }
-        };
-        pushUndo({ label: `capture from ${lastSite}`, run: undoFn });
-        const label =
-          added.length === 1
-            ? `Saved ${added[0].assetType === 'MP4' || added[0].assetType === 'WEBM' || added[0].assetType === 'MOV' ? 'video' : 'image'} from ${lastSite}`
-            : `Saved ${added.length} items from URLs`;
-        showToast(label, 'check', {
-          undo: () => {
-            undoStackRef.current.pop();
-            undoFn().then(() => showToast('Capture undone', 'arrow-counter-clockwise')).catch(() => {});
-          },
-        });
-      } else if (duplicateHit) {
-        setSelectedId(duplicateHit.id);
-        showToast('Already in your vault', 'check');
-      } else {
-        showToast(lastError || 'Could not capture media from URL', 'x', { isError: true });
-      }
+      finishImport(batch);
     },
-    [activeFolder, assets, inTauri, pushUndo, showToast]
+    [activeFolder, assets, inTauri, session, finishImport, showToast]
   );
 
   const handleCaptureFiles = useCallback(
     async (files: File[], folderOverride?: string) => {
-      if (files.length === 0) return;
-      const targetFolder =
-        folderOverride !== undefined ? folderOverride : isNonCollectionView(activeFolder) ? '' : activeFolder;
-      const added: Asset[] = [];
-      let duplicateHit: Asset | null = null;
+      const targetFolder = folderOverride ?? (isNonCollectionView(activeFolder) ? '' : activeFolder);
+      const batch: FileImports = { results: [], errors: [] };
       for (const file of files) {
         try {
-          const res = await vaultApi.importClipboardFile(file, targetFolder);
-          if (res.duplicate) duplicateHit = res.asset;
-          else added.push(res.asset);
-        } catch {
-          // continue remaining files
+          batch.results.push(await session.importClipboardFile(file, targetFolder));
+        } catch (err) {
+          batch.errors.push(err instanceof Error ? err.message : String(err));
         }
       }
-      if (added.length > 0) {
-        const addedIds = new Set(added.map((a) => a.id));
-        setAssets((prev) => [...added, ...prev.filter((a) => !addedIds.has(a.id))]);
-        setSelectedId(added[0].id);
-        setSync((s) => ({ ...s, totalAssets: s.totalAssets + added.length, lastSyncedLabel: 'Just now' }));
-        const undoFn = async () => {
-          setAssets((prev) => prev.filter((a) => !addedIds.has(a.id)));
-          setSync((s) => ({ ...s, totalAssets: Math.max(0, s.totalAssets - added.length) }));
-          revokeBlobUrls(added);
-          if (inTauri) {
-            await Promise.all(added.map((a) => vaultApi.deleteAssetPermanently(a.id)));
-          }
-        };
-        pushUndo({ label: 'import', run: undoFn });
-        showToast(
-          added.length === 1 ? `Saved ${added[0].title}` : `Saved ${added.length} assets`,
-          'check',
-          {
-            undo: () => {
-              undoStackRef.current.pop();
-              undoFn().then(() => showToast('Import undone', 'arrow-counter-clockwise')).catch(() => {});
-            },
-          }
-        );
-      } else if (duplicateHit) {
-        setSelectedId(duplicateHit.id);
-        showToast('Already in your vault', 'check');
-      } else {
-        showToast('Could not import dropped or pasted file', 'x', { isError: true });
-      }
+      finishImport(batch);
     },
-    [activeFolder, inTauri, pushUndo, showToast]
+    [activeFolder, session, finishImport]
   );
 
   const handlePasteFromClipboardButton = useCallback(async () => {
@@ -1096,7 +1008,7 @@ export default function App() {
     addUrlOpen,
     confirmState,
     cmdkOpen,
-    vaultSheetOpen,
+    vaultPanel,
     handleCaptureFiles,
     handleCaptureUrls,
   });
@@ -1104,7 +1016,7 @@ export default function App() {
     addUrlOpen,
     confirmState,
     cmdkOpen,
-    vaultSheetOpen,
+    vaultPanel,
     handleCaptureFiles,
     handleCaptureUrls,
   };
@@ -1112,7 +1024,7 @@ export default function App() {
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       const ctx = pasteGuardRef.current;
-      if (ctx.addUrlOpen || ctx.confirmState || ctx.cmdkOpen || ctx.vaultSheetOpen) return;
+      if (ctx.addUrlOpen || ctx.confirmState || ctx.cmdkOpen || ctx.vaultPanel) return;
       const target = e.target as HTMLElement | null;
       if (target && (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.isContentEditable)) return;
 
@@ -1163,49 +1075,40 @@ export default function App() {
     }
     const targetFolder = isNonCollectionView(activeFolder) ? '' : activeFolder;
     try {
-      const imported = await vaultApi.pickAndImportFiles(targetFolder);
-      if (imported.length > 0) {
-        setAssets((prev) => [...imported, ...prev]);
-        setSelectedId(imported[0].id);
-        setSync((s) => ({ ...s, totalAssets: s.totalAssets + imported.length, lastSyncedLabel: 'Just now' }));
-        const destLabel = targetFolder || 'Uncategorized';
-        showToast(
-          `Imported ${imported.length} ${imported.length === 1 ? 'asset' : 'assets'} into ${destLabel}`,
-          'cloud-check'
-        );
-      }
+      const batch = await session.pickAndImportFiles(targetFolder);
+      if (batch) finishImport(batch);
     } catch {
       showToast('Failed to import files', 'x', { isError: true });
     }
-  }, [inTauri, activeFolder, showToast]);
+  }, [inTauri, activeFolder, session, finishImport, showToast]);
 
   const handleSyncNow = useCallback(async () => {
     try {
-      const updated = await vaultApi.syncNow();
-      if (updated) setSync(updated);
-      else setSync((s) => ({ ...s, lastSyncedLabel: 'Just now' }));
+      const updated = await session.syncNow();
+      if (!updated) {
+        showToast('Sync is available in the desktop app', 'folder');
+        return;
+      }
+      setSync(updated);
+      setExportError(null);
       showToast('Linen Vault synced', 'cloud-check');
-    } catch {
-      showToast('Sync failed. Check vault folder permissions.', 'x', { isError: true });
+    } catch (err) {
+      setExportError(String(err));
     }
-  }, [showToast]);
+  }, [session, showToast]);
 
   const handleChooseVaultFolder = useCallback(async () => {
     try {
-      const st = await vaultApi.pickVaultFolder();
-      if (st) {
-        setAssets(st.assets);
-        setCollections(st.collections);
-        setSync(st.sync);
-        showToast('Switched Linen Vault folder', 'folder');
-        setVaultSheetOpen(false);
+      const next = await session.pickVaultFolder();
+      if (next) {
+        onSwitch(next);
       } else if (!inTauri) {
         showToast('Folder picker runs in the macOS desktop app', 'folder');
       }
-    } catch {
-      showToast('Could not open vault folder', 'x', { isError: true });
+    } catch (err) {
+      showToast(`Could not open vault folder. ${String(err)}`, 'x', { isError: true });
     }
-  }, [inTauri, showToast]);
+  }, [session, inTauri, onSwitch, showToast]);
 
   const resolveCollectionGroup = useCallback(
     (folderName: string): string => {
@@ -1217,186 +1120,81 @@ export default function App() {
     [collections]
   );
 
-  const handleUpdateAsset = useCallback(
-    async (id: string, patch: Partial<Asset>) => {
-      let previous: Asset | undefined;
-      setAssets((prev) =>
-        prev.map((a) => {
-          if (a.id !== id) return a;
-          previous = a;
-          return { ...a, ...patch };
-        })
-      );
+  const toggleBookmark = useCallback(
+    async (asset: Asset) => {
+      const bookmarked = !asset.bookmarked;
       try {
-        await vaultApi.updateAsset({
-          id,
-          title: patch.title,
-          notes: patch.notes,
-          url: patch.url,
-          dimensions: patch.dimensions,
-          duration: patch.duration,
-          rating: patch.rating,
-          folder: patch.folder,
-          collectionGroup: patch.collectionGroup,
-          bookmarked: patch.bookmarked,
-          trashed: patch.trashed,
-        });
+        await applyChanges([{ id: asset.id, bookmarked }]);
+        showToast(
+          bookmarked ? 'Saved to Bookmarks' : 'Removed from Bookmarks',
+          bookmarked ? 'heart-fill' : 'heart'
+        );
       } catch {
-        if (previous) {
-          const rollback = previous;
-          setAssets((prev) => prev.map((a) => (a.id === id ? rollback : a)));
-        }
         showToast('Failed to save changes', 'x', { isError: true });
       }
     },
-    [showToast]
+    [applyChanges, showToast]
   );
 
   const handleMoveAssets = useCallback(
-    async (ids: string[], targetFolder: string, recordUndo = true) => {
-      if (ids.length === 0) return;
-      const group = resolveCollectionGroup(targetFolder);
+    async (ids: string[], targetFolder: string) => {
       const idSet = new Set(ids);
-      const prevLocations = assets
-        .filter((a) => idSet.has(a.id))
-        .map((a) => ({ id: a.id, folder: a.folder, collectionGroup: a.collectionGroup }));
-
-      setAssets((prev) =>
-        prev.map((a) => (idSet.has(a.id) ? { ...a, folder: targetFolder, collectionGroup: group } : a))
-      );
-
+      const previous = assets
+        .filter((asset) => idSet.has(asset.id))
+        .map(({ id, folder, collectionGroup }) => ({ id, folder, collectionGroup }));
+      if (!previous.length) return;
+      const collectionGroup = resolveCollectionGroup(targetFolder);
       try {
-        await Promise.all(
-          ids.map((id) => vaultApi.updateAsset({ id, folder: targetFolder, collectionGroup: group }))
-        );
+        await applyChanges(previous.map(({ id }) => ({ id, folder: targetFolder, collectionGroup })));
+        const label = targetFolder || 'Uncategorized';
+        const undo = remember({ label: `move to ${label}`, changes: previous });
+        showToast(ids.length === 1 ? `Moved to ${label}` : `Moved ${ids.length} assets to ${label}`, 'folder', { undo });
       } catch {
-        const restoreMap = new Map(prevLocations.map((p) => [p.id, p]));
-        setAssets((prev) =>
-          prev.map((a) => {
-            const old = restoreMap.get(a.id);
-            return old ? { ...a, folder: old.folder, collectionGroup: old.collectionGroup } : a;
-          })
-        );
         showToast('Failed to move assets', 'x', { isError: true });
-        return;
-      }
-
-      const label = targetFolder || 'Uncategorized';
-      const undoFn = async () => {
-        const restoreMap = new Map(prevLocations.map((p) => [p.id, p]));
-        setAssets((prev) =>
-          prev.map((a) => {
-            const old = restoreMap.get(a.id);
-            return old ? { ...a, folder: old.folder, collectionGroup: old.collectionGroup } : a;
-          })
-        );
-        await Promise.all(
-          prevLocations.map((p) =>
-            vaultApi.updateAsset({ id: p.id, folder: p.folder, collectionGroup: p.collectionGroup })
-          )
-        );
-      };
-
-      if (recordUndo && prevLocations.length > 0) {
-        pushUndo({ label: `move to ${label}`, run: undoFn });
-        showToast(
-          ids.length === 1 ? `Moved to ${label}` : `Moved ${ids.length} assets to ${label}`,
-          'folder',
-          {
-            undo: () => {
-              undoStackRef.current.pop();
-              undoFn().then(() => showToast('Move undone', 'arrow-counter-clockwise')).catch(() => {
-                showToast('Could not undo move', 'x', { isError: true });
-              });
-            },
-          }
-        );
-      } else {
-        showToast(
-          ids.length === 1 ? `Moved to ${label}` : `Moved ${ids.length} assets to ${label}`,
-          'folder'
-        );
       }
     },
-    [assets, resolveCollectionGroup, pushUndo, showToast]
+    [assets, resolveCollectionGroup, applyChanges, remember, showToast]
   );
 
   const handleTrashAssets = useCallback(
-    async (ids: string[], trashed: boolean, recordUndo = true) => {
-      if (ids.length === 0) return;
+    async (ids: string[], trashed: boolean) => {
       const idSet = new Set(ids);
-      const prevStates = assets
-        .filter((a) => idSet.has(a.id))
-        .map((a) => ({ id: a.id, trashed: a.trashed }));
-
-      setAssets((prev) => prev.map((a) => (idSet.has(a.id) ? { ...a, trashed } : a)));
-      setSelectedIds([]);
-
+      const previous = assets.filter((item) => idSet.has(item.id)).map(({ id, trashed }) => ({ id, trashed }));
+      if (!previous.length) return;
       try {
-        await Promise.all(ids.map((id) => vaultApi.updateAsset({ id, trashed })));
+        await applyChanges(previous.map(({ id }) => ({ id, trashed })));
+        setSelectedIds([]);
+        const undo = remember({ label: trashed ? 'move to Trash' : 'restore', changes: previous });
+        const count = ids.length === 1 ? '' : ` ${ids.length} assets`;
+        const message = trashed ? `Moved${count} to Trash` : `Restored${count} from Trash`;
+        showToast(message, trashed ? 'trash' : 'arrow-counter-clockwise', { undo });
       } catch {
-        const map = new Map(prevStates.map((p) => [p.id, p.trashed]));
-        setAssets((prev) => prev.map((a) => (map.has(a.id) ? { ...a, trashed: map.get(a.id)! } : a)));
         showToast('Failed to update Trash state', 'x', { isError: true });
-        return;
-      }
-
-      const undoFn = async () => {
-        const map = new Map(prevStates.map((p) => [p.id, p.trashed]));
-        setAssets((prev) => prev.map((a) => (map.has(a.id) ? { ...a, trashed: map.get(a.id)! } : a)));
-        await Promise.all(prevStates.map((p) => vaultApi.updateAsset({ id: p.id, trashed: p.trashed })));
-      };
-
-      const msg = trashed
-        ? ids.length === 1
-          ? 'Moved to Trash'
-          : `Moved ${ids.length} assets to Trash`
-        : ids.length === 1
-          ? 'Restored from Trash'
-          : `Restored ${ids.length} assets`;
-
-      if (recordUndo && prevStates.length > 0) {
-        pushUndo({ label: trashed ? 'move to Trash' : 'restore', run: undoFn });
-        showToast(msg, trashed ? 'trash' : 'arrow-counter-clockwise', {
-          undo: () => {
-            undoStackRef.current.pop();
-            undoFn().then(() => showToast('Action undone', 'arrow-counter-clockwise')).catch(() => {
-              showToast('Could not undo action', 'x', { isError: true });
-            });
-          },
-        });
-      } else {
-        showToast(msg, trashed ? 'trash' : 'arrow-counter-clockwise');
       }
     },
-    [assets, pushUndo, showToast]
+    [assets, applyChanges, remember, showToast]
   );
 
   const executeDeletePermanently = useCallback(
-    async (ids: string[]) => {
-      if (ids.length === 0) return;
+    async (ids: string[], emptyTrash = false) => {
+      if (!ids.length) return;
       const idSet = new Set(ids);
       const removed = assets.filter((a) => idSet.has(a.id));
-      const backup = assets;
-      setAssets((prev) => prev.filter((a) => !idSet.has(a.id)));
-      setSelectedIds([]);
-      setLightboxOpen(false);
-      applyParentDepth(0);
-
       try {
-        await Promise.all(ids.map((id) => vaultApi.deleteAssetPermanently(id)));
-        revokeBlobUrls(removed);
-        setSync((s) => ({ ...s, totalAssets: Math.max(0, s.totalAssets - removed.length) }));
-        showToast(
-          ids.length === 1 ? 'Deleted permanently' : `Deleted ${ids.length} assets permanently`,
-          'trash'
-        );
+        const failures = await removeAssets(removed, emptyTrash);
+        setSelectedIds([]);
+        setLightboxOpen(false);
+        applyParentDepth(0);
+        if (failures.length) {
+          showToast(`Removed from vault. ${failures[0]}`, 'warning', { isError: true });
+          return;
+        }
+        showToast(ids.length === 1 ? 'Deleted permanently' : `Deleted ${ids.length} assets permanently`, 'trash');
       } catch {
-        setAssets(backup);
         showToast('Failed to delete permanently', 'x', { isError: true });
       }
     },
-    [assets, applyParentDepth, showToast]
+    [assets, applyParentDepth, removeAssets, showToast]
   );
 
   const requestDeletePermanently = useCallback(
@@ -1423,24 +1221,6 @@ export default function App() {
     [assetById, executeDeletePermanently]
   );
 
-  const executeEmptyTrash = useCallback(async () => {
-    const trashedItems = assets.filter((a) => a.trashed);
-    const trashedCount = trashedItems.length;
-    if (trashedCount === 0) return;
-    const backup = assets;
-    setAssets((prev) => prev.filter((a) => !a.trashed));
-    setSelectedIds([]);
-    try {
-      await vaultApi.emptyTrash();
-      revokeBlobUrls(trashedItems);
-      setSync((s) => ({ ...s, totalAssets: Math.max(0, s.totalAssets - trashedCount) }));
-      showToast(`Emptied ${trashedCount} ${trashedCount === 1 ? 'item' : 'items'} from Trash`, 'trash');
-    } catch {
-      setAssets(backup);
-      showToast('Failed to empty Trash', 'x', { isError: true });
-    }
-  }, [assets, showToast]);
-
   const requestEmptyTrash = useCallback(() => {
     const trashedCount = assets.filter((a) => a.trashed).length;
     if (trashedCount === 0) return;
@@ -1452,10 +1232,10 @@ export default function App() {
       onCancel: () => setConfirmState(null),
       onConfirm: () => {
         setConfirmState(null);
-        executeEmptyTrash();
+        executeDeletePermanently(assets.filter((a) => a.trashed).map((a) => a.id), true);
       },
     });
-  }, [assets, executeEmptyTrash]);
+  }, [assets, executeDeletePermanently]);
 
   const handleCopyFile = useCallback(
     async (asset: Asset) => {
@@ -1617,19 +1397,17 @@ export default function App() {
   const handleChangeCollectionIcon = useCallback(
     async (col: Collection, newIcon: string) => {
       if (!newIcon || newIcon === col.icon) return;
-      const prevCols = collections;
-      setCollections((prev) =>
-        prev.map((c) => (c.id === col.id ? { ...c, icon: newIcon } : c))
-      );
       try {
-        await vaultApi.updateCollectionIcon(col.id, newIcon);
+        await session.updateCollectionIcon(col.id, newIcon);
+        setCollections((prev) =>
+          prev.map((c) => (c.id === col.id ? { ...c, icon: newIcon } : c))
+        );
         showToast(`Updated icon for "${col.name}"`, newIcon);
       } catch {
-        setCollections(prevCols);
         showToast('Failed to update collection icon', 'x', { isError: true });
       }
     },
-    [collections, showToast]
+    [session, showToast]
   );
 
   const closeIconPicker = useCallback(() => {
@@ -1681,9 +1459,9 @@ export default function App() {
     setAddingRootCollection(false);
     if (!clean) return;
     try {
-      const col = await vaultApi.createCollection(clean, null, chosenIcon);
+      const col = await session.createCollection(clean, null, chosenIcon);
       if (!inTauri) {
-        await vaultApi.updateCollectionIcon(col.id, chosenIcon).catch(() => {});
+        await session.updateCollectionIcon(col.id, chosenIcon).catch(() => {});
       }
       setCollections((prev) => [...prev.filter((c) => c.id !== col.id), { ...col, icon: chosenIcon }]);
       selectFolder(col.name);
@@ -1702,9 +1480,9 @@ export default function App() {
     setAddingSubParent(null);
     if (!clean) return;
     try {
-      const col = await vaultApi.createCollection(clean, parentName, chosenIcon);
+      const col = await session.createCollection(clean, parentName, chosenIcon);
       if (!inTauri) {
-        await vaultApi.updateCollectionIcon(col.id, chosenIcon).catch(() => {});
+        await session.updateCollectionIcon(col.id, chosenIcon).catch(() => {});
       }
       setCollections((prev) => [...prev.filter((c) => c.id !== col.id), { ...col, icon: chosenIcon }]);
       setExpandedGroups((prev) => ({ ...prev, [parentName]: true }));
@@ -1732,10 +1510,13 @@ export default function App() {
       return;
     }
 
-    const prevCols = collections;
-    const prevAssets = assets;
-    const prevFolder = activeFolder;
-    const prevExpanded = expandedGroups;
+    try {
+      await session.renameCollection(col.id, clean);
+    } catch {
+      showToast('Failed to rename collection', 'x', { isError: true });
+      return;
+    }
+    updateCollectionReferences(new Set([col.name]), clean);
     setCollections((prev) =>
       prev.map((c) => {
         if (c.id === col.id) return { ...c, id: clean, name: clean };
@@ -1743,69 +1524,37 @@ export default function App() {
         return c;
       })
     );
-    setAssets((prev) =>
-      prev.map((a) => ({
-        ...a,
-        folder: a.folder === col.name ? clean : a.folder,
-        collectionGroup: a.collectionGroup === col.name ? clean : a.collectionGroup,
-      }))
-    );
     setExpandedGroups((prev) => {
       if (!(col.name in prev)) return prev;
       const next = { ...prev, [clean]: prev[col.name] };
       delete next[col.name];
       return next;
     });
-    if (activeFolder === col.name) setActiveFolder(clean);
+    setActiveFolder((folder) => folder === col.name ? clean : folder);
     if (quickSaveFolder === col.name) updateQuickSaveFolder(clean);
-
-    try {
-      await vaultApi.renameCollection(col.id, clean);
-      showToast(`Renamed to "${clean}"`, 'pencil-simple');
-    } catch {
-      setCollections(prevCols);
-      setAssets(prevAssets);
-      setExpandedGroups(prevExpanded);
-      if (prevFolder === col.name) setActiveFolder(prevFolder);
-      if (quickSaveFolder === col.name) updateQuickSaveFolder(col.name);
-      showToast('Failed to rename collection', 'x', { isError: true });
-    }
+    showToast(`Renamed to "${clean}"`, 'pencil-simple');
   };
 
   const executeDeleteCollection = async (col: Collection) => {
-    const childNames = new Set(collections.filter((c) => c.parent === col.name).map((c) => c.name));
-    const prevCols = collections;
-    const prevAssets = assets;
-    const prevFolder = activeFolder;
-    const prevQuickSave = quickSaveFolder;
-    const remainingCols = collections.filter((c) => c.id !== col.id && c.parent !== col.name);
-
-    setCollections(remainingCols);
-    setAssets((prev) =>
-      prev.map((a) => {
-        if (a.folder === col.name || childNames.has(a.folder) || a.collectionGroup === col.name) {
-          return { ...a, folder: '', collectionGroup: '' };
-        }
-        return a;
-      })
-    );
-    if (activeFolder === col.name || childNames.has(activeFolder)) {
-      setActiveFolder('All Assets');
-    }
-    if (quickSaveFolder === col.name || childNames.has(quickSaveFolder)) {
-      updateQuickSaveFolder(remainingCols[0]?.name || '');
-    }
-
     try {
-      await vaultApi.deleteCollection(col.id);
-      showToast(`Deleted "${col.name}" (assets kept in Uncategorized)`, 'trash');
+      await session.deleteCollection(col.id);
     } catch {
-      setCollections(prevCols);
-      setAssets(prevAssets);
-      setActiveFolder(prevFolder);
-      updateQuickSaveFolder(prevQuickSave);
       showToast('Failed to delete collection', 'x', { isError: true });
+      return;
     }
+    const removed = new Set([col.name]);
+    for (const parent of removed) {
+      for (const child of collections) {
+        if (child.parent === parent) removed.add(child.name);
+      }
+    }
+    updateCollectionReferences(removed);
+    setCollections((prev) => prev.filter((item) => !removed.has(item.name)));
+    setActiveFolder((folder) => removed.has(folder) ? 'All Assets' : folder);
+    if (removed.has(quickSaveFolder)) {
+      updateQuickSaveFolder(collections.find((item) => !removed.has(item.name))?.name || '');
+    }
+    showToast(`Deleted "${col.name}" (assets kept in Uncategorized)`, 'trash');
   };
 
   const requestDeleteCollection = (col: Collection) => {
@@ -1839,20 +1588,23 @@ export default function App() {
       const toIdx = next.findIndex((c) => c.id === targetId);
       const [moved] = next.splice(fromIdx, 1);
       next.splice(toIdx, 0, moved);
-      const reordered = next.map((c, idx) => ({ ...c, sortOrder: idx + 1 }));
-      setCollections(reordered);
-      vaultApi.reorderCollections(reordered.map((c) => c.id)).catch(() => {
+      const order = new Map(next.map((item, index) => [item.id, index + 1]));
+      session.reorderCollections([...order.keys()]).then(() => {
+        setCollections((prev) => prev
+          .map((item) => ({ ...item, sortOrder: order.get(item.id) ?? item.sortOrder }))
+          .sort((a, b) => a.sortOrder - b.sortOrder));
+      }).catch(() => {
         showToast('Failed to save collection order', 'x', { isError: true });
       });
     },
-    [collections, showToast]
+    [collections, session, showToast]
   );
 
   // Global macOS Keyboard Shortcuts + Gallery Arrow Navigation + ⌘Z Undo
   const keyContextRef = useRef({
     confirmState,
     cmdkOpen,
-    vaultSheetOpen,
+    vaultPanel,
     addUrlOpen,
     addMenuOpen,
     lightboxOpen,
@@ -1877,7 +1629,7 @@ export default function App() {
   keyContextRef.current = {
     confirmState,
     cmdkOpen,
-    vaultSheetOpen,
+    vaultPanel,
     addUrlOpen,
     addMenuOpen,
     lightboxOpen,
@@ -1910,7 +1662,7 @@ export default function App() {
         setLightboxOpen(false);
         setLightboxInfoOpen(false);
         ctx.applyParentDepth(0);
-        setVaultSheetOpen(false);
+        setVaultPanel(null);
         setProfileMenuOpen(false);
         setAddMenuOpen(false);
         setCmdkOpen((o) => !o);
@@ -1925,7 +1677,7 @@ export default function App() {
         e.preventDefault();
         setAddMenuOpen(false);
         setCmdkOpen(false);
-        setVaultSheetOpen(false);
+        setVaultPanel(null);
         setAddUrlOpen(true);
         return;
       }
@@ -1951,12 +1703,16 @@ export default function App() {
         return;
       }
 
-      if (ctx.cmdkOpen || ctx.vaultSheetOpen || ctx.addUrlOpen) {
-        return;
-      }
+      if (ctx.cmdkOpen || ctx.vaultPanel === 'profile' || ctx.addUrlOpen) return;
 
       const target = e.target as HTMLElement | null;
       if (target && (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.isContentEditable)) return;
+
+      if (e.key.toLowerCase() === 't' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.repeat) {
+        ctx.toggleTheme();
+        return;
+      }
+      if (ctx.vaultPanel === 'mcp') return;
 
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'z' && !ctx.lightboxOpen) {
         if (undoStackRef.current.length > 0) {
@@ -2016,11 +1772,6 @@ export default function App() {
         return;
       }
 
-      if (e.key === 't' || e.key === 'T') {
-        ctx.toggleTheme();
-        return;
-      }
-
       if (ctx.lightboxOpen) {
         if (e.key === 'ArrowRight') {
           e.preventDefault();
@@ -2067,6 +1818,31 @@ export default function App() {
     });
     return cols;
   }, [filteredAssets, columns]);
+
+  // Filtering and masonry reflow can remove a card without a pointerleave event.
+  useLayoutEffect(() => {
+    if (previewCard && (lightboxOpen || !previewCard.isConnected || !previewCard.matches(':hover'))) {
+      stopPreview();
+    }
+  }, [previewCard, masonryColumns, lightboxOpen, stopPreview]);
+
+  useEffect(() => {
+    if (!previewCard) return;
+    window.addEventListener('blur', stopPreview);
+    window.addEventListener('resize', stopPreview);
+    document.addEventListener('visibilitychange', stopPreview);
+    document.addEventListener('dragstart', stopPreview, true);
+    document.addEventListener('pointercancel', stopPreview, true);
+    document.addEventListener('scroll', stopPreview, true);
+    return () => {
+      window.removeEventListener('blur', stopPreview);
+      window.removeEventListener('resize', stopPreview);
+      document.removeEventListener('visibilitychange', stopPreview);
+      document.removeEventListener('dragstart', stopPreview, true);
+      document.removeEventListener('pointercancel', stopPreview, true);
+      document.removeEventListener('scroll', stopPreview, true);
+    };
+  }, [previewCard, stopPreview]);
 
   const folderCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -2832,7 +2608,7 @@ export default function App() {
                     setSelectMode(true);
                   }
                 }}
-                onOpenVaultSettings={() => setVaultSheetOpen(true)}
+                onOpenVaultSettings={() => setVaultPanel('profile')}
                 onChooseFolder={handleChooseVaultFolder}
                 onOpenAddUrl={() => setAddUrlOpen(true)}
                 onPasteClipboard={handlePasteFromClipboardButton}
@@ -2908,14 +2684,11 @@ export default function App() {
                           data-asset-id={asset.id}
                           style={{ aspectRatio: getAssetAspectRatio(asset) }}
                           draggable
-                          onMouseEnter={
-                            isVideoCard ? () => setHoveredVideoCardId(asset.id) : undefined
-                          }
-                          onMouseLeave={
-                            isVideoCard
-                              ? () => setHoveredVideoCardId((cur) => (cur === asset.id ? null : cur))
-                              : undefined
-                          }
+                          onPointerMove={isVideoCard ? (event) => {
+                            if (event.pointerType === 'touch' || event.buttons || event.currentTarget === previewCard) return;
+                            if (document.hasFocus() && !document.hidden) setPreviewCard(event.currentTarget);
+                          } : undefined}
+                          onPointerLeave={isVideoCard ? stopPreview : undefined}
                           onDragStart={(e) => {
                             const idsToDrag =
                               selectedIds.length > 0 && selectedIdSet.has(asset.id)
@@ -2946,8 +2719,8 @@ export default function App() {
                                 filename={asset.filename}
                                 assetType={asset.assetType}
                                 mode="card"
-                                loading="eager"
-                                hovered={isVideoCard ? hoveredVideoCardId === asset.id : undefined}
+                                loading="lazy"
+                                hovered={isVideoCard && previewCard?.dataset.assetId === asset.id}
                                 onDimensionsDetected={(w, h, dur) => handleDimensionsDetected(asset.id, w, h, dur)}
                               />
                             )}
@@ -3037,12 +2810,7 @@ export default function App() {
                               className={`card-action-circle ${asset.bookmarked ? 'is-bookmarked' : ''}`}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                const next = !asset.bookmarked;
-                                handleUpdateAsset(asset.id, { bookmarked: next });
-                                showToast(
-                                  next ? 'Saved to Bookmarks' : 'Removed from Bookmarks',
-                                  next ? 'heart-fill' : 'heart'
-                                );
+                                toggleBookmark(asset);
                               }}
                               title={asset.bookmarked ? 'Remove Bookmark' : 'Bookmark'}
                               aria-label={asset.bookmarked ? `Unlike ${asset.title}` : `Like ${asset.title}`}
@@ -3294,7 +3062,7 @@ export default function App() {
         onCreateCollectionAndAssign={async (asset, name) => {
           try {
             const existing = collections.find((c) => c.name.toLowerCase() === name.toLowerCase());
-            const created = existing ?? (await vaultApi.createCollection(name, null, 'folder'));
+            const created = existing ?? (await session.createCollection(name, null, 'folder'));
             const targetName = created.name;
             if (!existing) {
               setCollections((prev) => [...prev.filter((c) => c.id !== created.id), created]);
@@ -3426,12 +3194,7 @@ export default function App() {
           }}
           onStep={(delta) => stepAsset(delta)}
           onToggleBookmark={() => {
-            const next = !selectedAsset.bookmarked;
-            handleUpdateAsset(selectedAsset.id, { bookmarked: next });
-            showToast(
-              next ? 'Saved to Bookmarks' : 'Removed from Bookmarks',
-              next ? 'heart-fill' : 'heart'
-            );
+            toggleBookmark(selectedAsset);
           }}
           onOpenCollectionMenu={(asset, rect, triggerEl) => {
             setCardMenu(null);
@@ -3518,24 +3281,35 @@ export default function App() {
       />
 
       {/* LOCAL VAULT CONFIGURATION SHEET */}
-      {vaultSheetOpen && (
+      {vaultPanel === 'profile' && (
         <VaultSheet
-          sync={sync}
+          sync={{ ...sync, totalAssets: folderCount('All Assets'), lastSyncedLabel: exportError ? 'Pending' : sync.lastSyncedLabel }}
           profile={profile}
           onUpdateProfile={handleUpdateProfile}
-          onClose={() => setVaultSheetOpen(false)}
+          onClose={() => setVaultPanel(null)}
+          onOpenMcp={() => setVaultPanel('mcp')}
           onSyncNow={() => {
             handleSyncNow();
-            setVaultSheetOpen(false);
+            setVaultPanel(null);
           }}
           onChooseCustomFolder={handleChooseVaultFolder}
-          onCopyText={(text, label) => {
-            vaultApi.copyText(text).then(
-              () => showToast(`Copied ${label}`, 'copy'),
-              () => showToast(`Could not copy ${label}`, 'x', { isError: true })
-            );
-          }}
         />
+      )}
+      {vaultPanel === 'mcp' && (
+        <McpSheet
+          key={sync.vaultPath}
+          vaultPath={sync.vaultPath}
+          onClose={() => setVaultPanel(null)}
+        />
+      )}
+
+      {exportError && !toast && !vaultPanel && (
+        <div className="toast-root" role="alert">
+          <div className="linen-toast is-error" title={exportError}>
+            <span>Vault export failed. Changes are saved locally.</span>
+            <button className="toast-undo-btn" onClick={handleSyncNow}>Retry</button>
+          </div>
+        </div>
       )}
 
       {/* TOAST (TOP-CENTER + UNDO SUPPORT) */}

@@ -182,15 +182,117 @@ export const vaultApi = {
       })),
       sync: {
         vaultPath: '~/Linen Vault',
-        lastSyncedLabel: '2s ago',
+        vaultSession: 'preview',
+        lastSyncedLabel: 'Preview only',
         totalAssets: FALLBACK_ASSETS.length,
       },
       theme: savedTheme,
     };
   },
 
-  async pickAndImportFiles(folder: string): Promise<Asset[]> {
-    if (!isTauriRuntime()) return [];
+  async copyFile(assetId: string, filename: string): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('copy_file_to_clipboard', { assetId });
+    } else if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(filename);
+    } else {
+      throw new Error('Clipboard is unavailable in this browser context');
+    }
+  },
+
+  async copyText(text: string): Promise<void> {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      throw new Error('Clipboard is unavailable in this browser context');
+    }
+  },
+
+  async openAsset(assetId: string): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('open_asset_in_app', { assetId });
+    }
+  },
+
+  async openExternalUrl(url: string): Promise<void> {
+    const trimmed = url.trim();
+    if (!/^https?:\/\//i.test(trimmed)) return;
+    if (isTauriRuntime()) {
+      await invoke('open_external_url', { url: trimmed });
+    } else {
+      window.open(trimmed, '_blank', 'noopener,noreferrer');
+    }
+  },
+
+  async revealInFinder(assetId: string): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('reveal_asset_in_finder', { assetId });
+    }
+  },
+
+  async revealAssetsInFinder(assetIds: string[]): Promise<void> {
+    if (assetIds.length === 0) return;
+    if (isTauriRuntime()) {
+      await invoke('reveal_assets_in_finder', { assetIds });
+    }
+  },
+
+  async getMcpConfig(vaultPathFallback = '~/Linen Vault'): Promise<McpConfigInfo> {
+    if (isTauriRuntime()) {
+      return invoke<McpConfigInfo>('get_mcp_config');
+    }
+    const binaryPath = '/Applications/Linen.app/Contents/MacOS/linen-mcp';
+    const configJson = JSON.stringify(
+      {
+        mcpServers: {
+          linen: {
+            command: binaryPath,
+            args: ['--vault', vaultPathFallback],
+          },
+        },
+      },
+      null,
+      2
+    );
+    return {
+      binaryPath,
+      vaultPath: vaultPathFallback,
+      configJson,
+      binaryBuilt: true,
+      warning: null,
+    };
+  },
+};
+
+export interface FileImports {
+  results: IngestResult[];
+  errors: string[];
+}
+
+interface DeleteResult {
+  deleted: number;
+  cleanupErrors: string[];
+}
+
+export type ExportStatus = { Ok: SyncInfo } | { Err: string };
+
+export class VaultSession {
+  constructor(
+    private readonly id: string,
+    private readonly onExport: (result: ExportStatus) => void
+  ) {}
+
+  private async save<T>(command: string, args: Record<string, unknown>): Promise<T> {
+    const result = await invoke<{ value: T; sync: ExportStatus | null }>(command, {
+      ...args,
+      vaultSession: this.id,
+    });
+    if (result.sync) this.onExport(result.sync);
+    return result.value;
+  }
+
+  async pickAndImportFiles(folder: string): Promise<FileImports | null> {
+    if (!isTauriRuntime()) return null;
     const selected = await openDialog({
       multiple: true,
       filters: [
@@ -200,19 +302,18 @@ export const vaultApi = {
         },
       ],
     });
-    if (!selected) return [];
+    if (!selected) return null;
     const paths = Array.isArray(selected) ? selected : [selected];
-    return invoke<Asset[]>('import_files', { paths, folder });
-  },
+    return this.importPaths(paths, folder);
+  }
 
-  async importPaths(paths: string[], folder: string): Promise<Asset[]> {
-    if (!isTauriRuntime()) return [];
-    return invoke<Asset[]>('import_files', { paths, folder });
-  },
+  async importPaths(paths: string[], folder: string): Promise<FileImports> {
+    return this.save<FileImports>('import_files', { paths, folder });
+  }
 
   async importFromUrl(url: string, folder: string, extraTags: string[] = []): Promise<IngestResult> {
     if (isTauriRuntime()) {
-      return invoke<IngestResult>('import_from_url', { url, folder, tags: extraTags });
+      return this.save<IngestResult>('import_from_url', { url, folder, tags: extraTags });
     }
 
     const res = await fetch(`/api/resolve-url?url=${encodeURIComponent(url)}`);
@@ -303,7 +404,7 @@ export const vaultApi = {
       duplicate: false,
       sourceSite: data.sourceSite,
     };
-  },
+  }
 
   async importClipboardFile(file: File, folder: string): Promise<IngestResult> {
     const isVid = file.type.startsWith('video/') || /\.(mp4|mov|webm)$/i.test(file.name);
@@ -317,7 +418,7 @@ export const vaultApi = {
 
     if (isTauriRuntime()) {
       const base64Data = await blobToBase64(file);
-      return invoke<IngestResult>('import_clipboard_image', {
+      return this.save<IngestResult>('import_clipboard_image', {
         base64Data,
         filename: safeFilename,
         folder,
@@ -371,31 +472,31 @@ export const vaultApi = {
       duplicate: false,
       sourceSite: 'Clipboard',
     };
-  },
+  }
 
-  async updateAsset(payload: AssetUpdatePayload): Promise<void> {
+  async updateAssets(payloads: AssetUpdatePayload[]): Promise<void> {
     if (isTauriRuntime()) {
-      await invoke('update_asset', { payload });
+      await this.save('update_assets', { payloads });
     }
-  },
+  }
 
   async createCollection(name: string, parent?: string | null, icon?: string): Promise<Collection> {
     if (isTauriRuntime()) {
-      return invoke<Collection>('create_collection', { name, parent: parent ?? null, icon: icon ?? 'cube' });
+      return this.save<Collection>('create_collection', { name, parent: parent ?? null, icon: icon ?? 'cube' });
     }
     return { id: name, name, parent: parent ?? null, icon: icon ?? 'cube', sortOrder: 99 };
-  },
+  }
 
   async renameCollection(id: string, newName: string): Promise<Collection | null> {
     if (isTauriRuntime()) {
-      return invoke<Collection>('rename_collection', { id, newName });
+      return this.save<Collection>('rename_collection', { id, newName });
     }
     return null;
-  },
+  }
 
   async updateCollectionIcon(id: string, icon: string): Promise<Collection | null> {
     if (isTauriRuntime()) {
-      return invoke<Collection>('update_collection_icon', { id, icon });
+      return this.save<Collection>('update_collection_icon', { id, icon });
     }
     try {
       const raw = localStorage.getItem('linen-collection-icons');
@@ -406,123 +507,47 @@ export const vaultApi = {
       // ignore storage errors
     }
     return null;
-  },
+  }
 
   async deleteCollection(id: string): Promise<void> {
     if (isTauriRuntime()) {
-      await invoke('delete_collection', { id });
+      await this.save('delete_collection', { id });
     }
-  },
+  }
 
   async reorderCollections(orderedIds: string[]): Promise<void> {
     if (isTauriRuntime()) {
-      await invoke('reorder_collections', { orderedIds });
+      await this.save('reorder_collections', { orderedIds });
     }
-  },
+  }
 
-  async deleteAssetPermanently(assetId: string): Promise<void> {
-    if (isTauriRuntime()) {
-      await invoke('delete_asset_permanently', { assetId });
-    }
-  },
+  async deleteAssets(assetIds: string[]): Promise<DeleteResult> {
+    if (!isTauriRuntime()) return { deleted: assetIds.length, cleanupErrors: [] };
+    return this.save<DeleteResult>('delete_assets_permanently', { assetIds });
+  }
 
-  async emptyTrash(): Promise<number> {
-    if (isTauriRuntime()) {
-      return invoke<number>('empty_trash');
-    }
-    return 0;
-  },
+  async emptyTrash(): Promise<DeleteResult> {
+    if (!isTauriRuntime()) return { deleted: 0, cleanupErrors: [] };
+    return this.save<DeleteResult>('empty_trash', {});
+  }
 
   async setTheme(theme: 'dark' | 'light'): Promise<void> {
     if (isTauriRuntime()) {
-      await invoke('set_theme', { theme });
+      await invoke('set_theme', { theme, vaultSession: this.id });
     }
-  },
+  }
 
   async syncNow(): Promise<SyncInfo | null> {
     if (isTauriRuntime()) {
-      return invoke<SyncInfo>('sync_vault_now');
+      return invoke<SyncInfo>('sync_vault_now', { vaultSession: this.id });
     }
     return null;
-  },
+  }
 
   async pickVaultFolder(): Promise<VaultState | null> {
     if (!isTauriRuntime()) return null;
     const selected = await openDialog({ directory: true, multiple: false, title: 'Choose Linen Vault Folder' });
     if (!selected || Array.isArray(selected)) return null;
-    return invoke<VaultState>('switch_vault_folder', { path: selected });
-  },
-
-  async copyFile(assetId: string, filename: string): Promise<void> {
-    if (isTauriRuntime()) {
-      await invoke('copy_file_to_clipboard', { assetId });
-    } else if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(filename);
-    } else {
-      throw new Error('Clipboard is unavailable in this browser context');
-    }
-  },
-
-  async copyText(text: string): Promise<void> {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-    } else {
-      throw new Error('Clipboard is unavailable in this browser context');
-    }
-  },
-
-  async openAsset(assetId: string): Promise<void> {
-    if (isTauriRuntime()) {
-      await invoke('open_asset_in_app', { assetId });
-    }
-  },
-
-  async openExternalUrl(url: string): Promise<void> {
-    const trimmed = url.trim();
-    if (!/^https?:\/\//i.test(trimmed)) return;
-    if (isTauriRuntime()) {
-      await invoke('open_external_url', { url: trimmed });
-    } else {
-      window.open(trimmed, '_blank', 'noopener,noreferrer');
-    }
-  },
-
-  async revealInFinder(assetId: string): Promise<void> {
-    if (isTauriRuntime()) {
-      await invoke('reveal_asset_in_finder', { assetId });
-    }
-  },
-
-  async revealAssetsInFinder(assetIds: string[]): Promise<void> {
-    if (assetIds.length === 0) return;
-    if (isTauriRuntime()) {
-      await invoke('reveal_assets_in_finder', { assetIds });
-    }
-  },
-
-  async getMcpConfig(vaultPathFallback = '~/Linen Vault'): Promise<McpConfigInfo> {
-    if (isTauriRuntime()) {
-      return invoke<McpConfigInfo>('get_mcp_config');
-    }
-    const binaryPath = '/Applications/Linen.app/Contents/MacOS/linen-mcp';
-    const configJson = JSON.stringify(
-      {
-        mcpServers: {
-          linen: {
-            command: binaryPath,
-            args: ['--vault', vaultPathFallback],
-          },
-        },
-      },
-      null,
-      2
-    );
-    return {
-      binaryPath,
-      vaultPath: vaultPathFallback,
-      configJson,
-      binaryBuilt: true,
-      warning: null,
-    };
-  },
-};
+    return invoke<VaultState>('switch_vault_folder', { path: selected, vaultSession: this.id });
+  }
+}

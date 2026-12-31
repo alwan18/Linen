@@ -1,6 +1,7 @@
 use crate::db::VaultDb;
 use crate::models::{Asset, Collection, SyncInfo, VaultState};
 use image::imageops::FilterType;
+use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -57,6 +58,7 @@ impl McpServer {
                 collections,
                 sync: SyncInfo {
                     vault_path: self.vault_dir.to_string_lossy().to_string(),
+                    vault_session: String::new(),
                     last_synced_label: parsed
                         .get("exportedAt")
                         .and_then(|v| v.as_str())
@@ -73,6 +75,19 @@ impl McpServer {
             "No Linen vault found at {}. Launch the Linen desktop app first or pass --vault <path>.",
             self.vault_dir.display()
         ))
+    }
+
+    fn load_asset(&self, id_or_filename: &str) -> Result<Asset, String> {
+        let needle = id_or_filename.trim();
+        let asset = if self.vault_dir.join("vault.db").exists() {
+            let db = VaultDb::open_read_only(self.vault_dir.clone())
+                .map_err(|e| format!("Failed to open Linen vault database: {e}"))?;
+            lookup_asset(&db, needle).map_err(|e| format!("Failed to read Linen asset: {e}"))?
+        } else {
+            let state = self.load_vault_state()?;
+            find_asset(&state.assets, needle).cloned()
+        };
+        asset.ok_or_else(|| format!("Asset not found: {id_or_filename}"))
     }
 
     pub fn handle_message(&self, msg: &Value) -> Option<Value> {
@@ -171,11 +186,10 @@ impl McpServer {
     }
 
     fn call_tool(&self, name: &str, args: &Value) -> Result<Value, String> {
-        let state = self.load_vault_state()?;
         match name {
-            "get_vault_summary" => Ok(tool_json_result(&build_vault_summary(&state))),
-            "list_collections" => Ok(tool_json_result(&build_collections_list(&state))),
-            "list_assets" => Ok(tool_json_result(&filter_assets(&state, args))),
+            "get_vault_summary" => Ok(tool_json_result(&build_vault_summary(&self.load_vault_state()?))),
+            "list_collections" => Ok(tool_json_result(&build_collections_list(&self.load_vault_state()?))),
+            "list_assets" => Ok(tool_json_result(&filter_assets(&self.load_vault_state()?, args))),
             "search_by_color" => {
                 let hex = args.get("hex").and_then(|v| v.as_str()).ok_or_else(|| {
                     "Missing required argument: hex (example: \"#6DB8DF\")".to_string()
@@ -190,7 +204,7 @@ impl McpServer {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(25)
                     .clamp(1, 200) as usize;
-                let res = search_assets_by_color(&state, hex, threshold, limit)?;
+                let res = search_assets_by_color(&self.load_vault_state()?, hex, threshold, limit)?;
                 Ok(tool_json_result(&res))
             }
             "get_asset" => {
@@ -198,9 +212,8 @@ impl McpServer {
                     .get("id")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "Missing required argument: id".to_string())?;
-                let asset = find_asset(&state.assets, id)
-                    .ok_or_else(|| format!("Asset not found: {id}"))?;
-                let detail = self.build_asset_detail(asset);
+                let asset = self.load_asset(id)?;
+                let detail = self.build_asset_detail(&asset);
                 Ok(tool_json_result(&detail))
             }
             "read_asset_file" => {
@@ -217,9 +230,8 @@ impl McpServer {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(1600)
                     .clamp(128, 4096) as u32;
-                let asset = find_asset(&state.assets, id)
-                    .ok_or_else(|| format!("Asset not found: {id}"))?;
-                self.read_asset_tool_result(asset, include_image, max_dim)
+                let asset = self.load_asset(id)?;
+                self.read_asset_tool_result(&asset, include_image, max_dim)
             }
             _ => Err(format!("Unknown tool: {name}")),
         }
@@ -260,8 +272,8 @@ impl McpServer {
     }
 
     fn read_resource(&self, uri: &str) -> Result<Vec<Value>, String> {
-        let state = self.load_vault_state()?;
         if uri == "linen://vault/summary" {
+            let state = self.load_vault_state()?;
             let text = serde_json::to_string_pretty(&build_vault_summary(&state))
                 .map_err(|e| e.to_string())?;
             return Ok(vec![json!({
@@ -271,6 +283,7 @@ impl McpServer {
             })]);
         }
         if uri == "linen://vault/collections" {
+            let state = self.load_vault_state()?;
             let text = serde_json::to_string_pretty(&build_collections_list(&state))
                 .map_err(|e| e.to_string())?;
             return Ok(vec![json!({
@@ -282,9 +295,8 @@ impl McpServer {
 
         if let Some(rest) = uri.strip_prefix("linen://asset/") {
             if let Some(id) = rest.strip_suffix("/metadata") {
-                let asset = find_asset(&state.assets, id)
-                    .ok_or_else(|| format!("Asset not found: {id}"))?;
-                let text = serde_json::to_string_pretty(&self.build_asset_detail(asset))
+                let asset = self.load_asset(id)?;
+                let text = serde_json::to_string_pretty(&self.build_asset_detail(&asset))
                     .map_err(|e| e.to_string())?;
                 return Ok(vec![json!({
                     "uri": uri,
@@ -293,8 +305,7 @@ impl McpServer {
                 })]);
             }
 
-            let asset = find_asset(&state.assets, rest)
-                .ok_or_else(|| format!("Asset not found: {rest}"))?;
+            let asset = self.load_asset(rest)?;
             let path = self.resolve_safe_vault_path(&asset.file_path)?;
             let mime = mime_for_asset_type(&asset.asset_type, &asset.filename);
             let metadata = fs::metadata(&path)
@@ -324,7 +335,7 @@ impl McpServer {
 
             let text = serde_json::to_string_pretty(&json!({
                 "note": "File exceeds 8 MB inline resource limit; inspect via filePath on disk or call read_asset_file for poster preview.",
-                "asset": self.build_asset_detail(asset)
+                "asset": self.build_asset_detail(&asset)
             }))
             .map_err(|e| e.to_string())?;
             return Ok(vec![json!({
@@ -939,6 +950,23 @@ fn search_assets_by_color(
     }))
 }
 
+fn lookup_asset(db: &VaultDb, needle: &str) -> rusqlite::Result<Option<Asset>> {
+    // Keep primary-key lookups indexed and preserve filename fallback in gallery order.
+    if let Some(asset) = db.asset_by_id(needle)? {
+        return Ok(Some(asset));
+    }
+    let id = db.conn.query_row(
+        "SELECT id FROM assets WHERE filename = ?1 COLLATE NOCASE
+         ORDER BY sort_index ASC, imported DESC LIMIT 1",
+        [needle],
+        |row| row.get::<_, String>(0),
+    ).optional()?;
+    match id {
+        Some(id) => db.asset_by_id(&id),
+        None => Ok(None),
+    }
+}
+
 fn find_asset<'a>(assets: &'a [Asset], id_or_filename: &str) -> Option<&'a Asset> {
     let needle = id_or_filename.trim();
     assets
@@ -1162,6 +1190,10 @@ mod tests {
         drop(db);
 
         let server = McpServer::new(tmp.clone());
+        let by_filename = server.load_asset(" SKY-STUDY.PNG ").unwrap();
+        assert_eq!(by_filename.id, asset.id);
+        assert_eq!(by_filename.tags, asset.tags);
+        assert!(server.load_asset("missing").is_err());
 
         // 1. Initialize
         let init = server
