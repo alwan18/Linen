@@ -1,3 +1,4 @@
+import { LinenIcon } from './LinenIcon';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { PhIcon } from '../icons';
@@ -336,13 +337,7 @@ export function ProfileMenu({
           aria-expanded={open}
         >
           <span className="cosmos-avatar-core" aria-hidden="true">
-            {profile.avatarDataUrl ? (
-              <img src={profile.avatarDataUrl} alt="" className="profile-avatar-img" />
-            ) : (
-              <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
-                <path d="M1 11L6 1L11 11H8.25L6 6.37L3.75 11H1Z" fill="currentColor" />
-              </svg>
-            )}
+            <LinenIcon avatar={profile.avatarDataUrl} />
           </span>
         </button>
 
@@ -487,13 +482,7 @@ export function ProfileMenu({
               >
                 <span className="cosmos-profile-row-title">{profile.workspaceName}</span>
                 <span className="cosmos-avatar-mini" aria-hidden="true">
-                  {profile.avatarDataUrl ? (
-                    <img src={profile.avatarDataUrl} alt="" className="profile-avatar-img" />
-                  ) : (
-                    <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
-                      <path d="M1 11L6 1L11 11H8.25L6 6.37L3.75 11H1Z" fill="currentColor" />
-                    </svg>
-                  )}
+                  <LinenIcon avatar={profile.avatarDataUrl} />
                 </span>
               </button>
 

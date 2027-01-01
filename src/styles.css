@@ -53,9 +53,6 @@
   --danger-solid-bg: #DC2626;
   --danger-solid-ink: #FFFFFF;
 
-  --brand-badge-bg: #F6F5F4;
-  --brand-badge-ink: #0C0A09;
-
   --btn-primary-bg: #F6F5F4;
   --btn-primary-ink: #0C0A09;
   --btn-secondary-bg: #2E2B29;
@@ -106,9 +103,6 @@
   --danger-border: rgba(200, 30, 30, 0.24);
   --danger-solid-bg: #C81E1E;
   --danger-solid-ink: #FFFFFF;
-
-  --brand-badge-bg: #0F0F0F;
-  --brand-badge-ink: #FFFFFF;
 
   --btn-primary-bg: #0F0F0F;
   --btn-primary-ink: #FFFFFF;
@@ -3778,25 +3772,9 @@ button {
   color: var(--ink-primary);
 }
 
-.capture-emblem-row {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  color: var(--ink-primary);
-}
-.capture-emblem-mark {
-  display: block;
-}
-.capture-emblem-dot {
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
-  background: var(--ink-muted);
-  opacity: 0.7;
-}
-.capture-emblem-link {
-  color: var(--ink-primary);
+.capture-url-modal > .linen-icon {
+  width: 28px;
+  height: 28px;
 }
 
 .capture-title {
@@ -4000,14 +3978,17 @@ button {
 .cosmos-avatar-core {
   width: 34px;
   height: 34px;
-  border-radius: 50%;
-  overflow: hidden;
-  background: var(--brand-badge-bg);
-  color: var(--brand-badge-ink);
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+}
+
+.linen-icon {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
 }
 
 .profile-avatar-img {
@@ -4300,10 +4281,6 @@ button {
 .cosmos-avatar-mini {
   width: 24px;
   height: 24px;
-  border-radius: 50%;
-  overflow: hidden;
-  background: var(--brand-badge-bg);
-  color: var(--brand-badge-ink);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -4571,10 +4548,6 @@ button {
 .profile-sheet-mark {
   width: 32px;
   height: 32px;
-  border-radius: 50%;
-  overflow: hidden;
-  background: var(--brand-badge-bg);
-  color: var(--brand-badge-ink);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -4592,21 +4565,17 @@ button {
   position: relative;
   width: 52px;
   height: 52px;
-  border-radius: 50%;
-  overflow: hidden;
-  background: var(--brand-badge-bg);
-  color: var(--brand-badge-ink);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  border: 1px solid var(--border-group);
+  background: transparent;
+  border-radius: 26%;
+  overflow: hidden;
 }
 
-.profile-avatar-fallback {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+.profile-avatar-upload-btn:has(.profile-avatar-img) {
+  border-radius: 50%;
 }
 
 .profile-avatar-overlay {

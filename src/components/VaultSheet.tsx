@@ -1,3 +1,4 @@
+import { LinenIcon } from './LinenIcon';
 import React, { useEffect, useRef, useState } from 'react';
 import { PhIcon } from '../icons';
 import { useModalFocusTrap } from '../utils/focusTrap';
@@ -132,13 +133,7 @@ export function VaultSheet({
         <div className="sheet-header">
           <div className="sheet-title-wrap">
             <span className="profile-sheet-mark" aria-hidden="true">
-              {profile.avatarDataUrl ? (
-                <img src={profile.avatarDataUrl} alt="" className="profile-avatar-img" />
-              ) : (
-                <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
-                  <path d="M1 11L6 1L11 11H8.25L6 6.37L3.75 11H1Z" fill="currentColor" />
-                </svg>
-              )}
+              <LinenIcon avatar={profile.avatarDataUrl} />
             </span>
             <div>
               <div className="sheet-title">{nameDraft.trim() || 'Linen Vault'}</div>
@@ -159,15 +154,7 @@ export function VaultSheet({
               aria-label="Upload profile image"
               title="Upload profile image"
             >
-              {profile.avatarDataUrl ? (
-                <img src={profile.avatarDataUrl} alt={profile.workspaceName} className="profile-avatar-img" />
-              ) : (
-                <span className="profile-avatar-fallback" aria-hidden="true">
-                  <svg width="16" height="16" viewBox="0 0 12 12" fill="none">
-                    <path d="M1 11L6 1L11 11H8.25L6 6.37L3.75 11H1Z" fill="currentColor" />
-                  </svg>
-                </span>
-              )}
+              <LinenIcon avatar={profile.avatarDataUrl} />
               <span className="profile-avatar-overlay" aria-hidden="true">
                 <PhIcon name="camera" size={14} />
               </span>

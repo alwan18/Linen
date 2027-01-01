@@ -1,3 +1,4 @@
+import { LinenIcon } from './LinenIcon';
 import { useEffect, useRef, useState } from 'react';
 import { Bookmark, Check, ChevronRight, Copy, Ellipsis, FolderClosed, Palette, ShieldCheck, X } from 'lucide-react';
 import { isTauriRuntime, vaultApi } from '../api/vault';
@@ -81,9 +82,7 @@ export function McpSheet({ vaultPath, onClose }: McpSheetProps) {
         <header className="sheet-header">
           <div className="sheet-title-wrap">
             <span className="profile-sheet-mark" aria-hidden="true">
-              <svg width="14" height="14" viewBox="0 0 12 12" fill="currentColor">
-                <path d="M1 11L6 1L11 11H8.25L6 6.37L3.75 11H1Z" />
-              </svg>
+              <LinenIcon />
             </span>
             <div>
               <h2 className="sheet-title" id="mcp-title">AI &amp; MCP</h2>

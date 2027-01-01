@@ -1,102 +1,77 @@
 # Linen
 
-Personal, open-source macOS visual asset vault built with **Tauri v2**, **Rust**, **SQLite**, **React**, and **TypeScript**.
+**A free, open-source visual reference vault for macOS.** Save images, clips, and design files in a folder you control. Organize them into collections and find them again by keyword or color.
 
-Linen is free and open source. Anyone can download, use, modify, and fork this repository for free.
+![Linen in light mode, with a sidebar of collections and a masonry gallery of visual references](docs/images/linen-gallery.jpg)
 
-## Open Source
+[Build Linen](#build-linen-on-macos) · [Connect an AI agent](#connect-an-ai-agent) · [Back up your vault](#back-up-and-restore-a-vault)
 
-- **Download & Use for Free:** Clone the repository and build the native macOS `.app` or `.dmg` directly from source using the steps below.
-- **Fork & Customize:** Fork [alwan18/Linen](https://github.com/alwan18/Linen) on GitHub to adapt features, themes, or workflows for your own needs.
-- **Contribute:** Issues, bug reports, and pull requests are welcome.
+## What you can do
 
-```bash
+- **Capture references.** Drop in local files, paste from the clipboard, or open **Add → Import from URL** to save supported images and videos from the web.
+- **Build a library.** Group references into nested collections, bookmark favorites, and move several items at once.
+- **Find a look again.** Search by keyword or select a swatch to find assets with similar colors. Open an image to see and copy colors from its extracted palette.
+- **Review visuals.** Browse a masonry gallery in light or dark mode, hover to preview videos, and open references in the full-screen lightbox.
+- **Connect an agent.** Give an MCP-compatible client read-only access to the vault you choose.
+
+## Build Linen on macOS
+
+Linen targets macOS 13 or later. Install Node.js with npm, stable Rust with Cargo, and the Xcode Command Line Tools. See the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/#macos) for platform setup.
+
+```sh
 git clone https://github.com/alwan18/Linen.git
 cd Linen
-```
-
-## Features
-
-- **Native Rust + SQLite Vault (`src-tauri/src/db.rs`)**: Stores asset metadata, poster thumbnails, custom tags, ratings, nested collections, and SHA-256 content hashes in `vault.db` alongside local files in `assets/`.
-- **Universal URL Capture (`src-tauri/src/ingest.rs`, `vite.config.ts`)**: Paste or import links from Pinterest, Cosmos, Savee, Designeer, Recent, Details.so, direct image/video URLs, and general web pages (OpenGraph, JSON-LD, inline HTML5 video, and hero image fallback) with SSRF protection, safe redirect validation, and real dimension and duration metadata extraction.
-- **Clipboard Paste & Local Import (`src-tauri/src/color.rs`)**: Import images (`.jpg`, `.png`, `.webp`, `.gif`), videos (`.mp4`, `.mov`, `.webm`), vectors (`.svg`), and design files (`.fig`, `.sketch`, `.paper`, `.pdf`) via `⌘O`, clipboard paste (preserving named filenames when present), the `+` button, or drag-and-drop. Automatically extracts image dimensions and a 6-swatch dominant color palette in Rust.
-- **Savee-Style Multi-Select**: Select multiple cards in the masonry grid for batch collection moves, tagging, trash, or multi-file reveal in Finder (`open -R`).
-- **Local Folder Vault**: Switch to any local vault folder with portable `linen-vault.json` manifest exports.
-- **Read-Only MCP Server (`linen-mcp`)**: Local `stdio` JSON-RPC 2.0 server letting AI tools (Antigravity, Claude Desktop, Cursor, Claude Code) read vault collections, metadata, colors, source URLs, SVG/text content, and actual image or video poster previews safely.
-- **Monochrome Apple UI**:
-  - Dark Mode and Light Mode (`T`), translucent glass surfaces, continuous sidebar highlight, and nested collections with a lazy Lucide icon picker.
-  - **Centered Inline Expanding Search**: Live filtering across titles, tags, notes, source URLs, colors, and formats without leaving the canvas.
-  - **Inline Apple Sliders**: Smooth masonry density, padding, and corner radius controls with discrete `0, 4, 8, 16, 24` stops.
-  - **Continuous Squircle Corners**: Native `corner-shape: squircle` on supporting engines plus a `superellipse(2)` SVG fallback for macOS WKWebView versions before Safari 27.3.
-  - **Full-Viewport Lightbox**: Edge-to-edge distraction-free preview with zero overlay backdrop, keyboard navigation (`Space`, `Esc`, `←`, `→`), video playback with persisted poster thumbnails, related vault items below the stage, and a slide-over details drawer (`I`).
-
-## Running Locally
-
-```bash
-export PATH="$HOME/.cargo/bin:$PATH"
-npm install
-npm run tauri dev
-```
-
-## Building a Native macOS `.app` / `.dmg`
-
-```bash
-export PATH="$HOME/.cargo/bin:$PATH"
+npm ci
 npm run tauri build
 ```
 
-## Exporting and restoring a vault
+Find **Linen.app** in `src-tauri/target/release/bundle/macos/` and the disk image in `src-tauri/target/release/bundle/dmg/`.
 
-Linen saves library changes in `vault.db` and exports a portable snapshot to `linen-vault.json`. Check **Profile & settings → Manifest export** before copying a vault. If it says **Pending**, choose **Sync Now** and wait for a timestamp. A failed export leaves committed edits in the local database.
+Run `npm run tauri dev` to develop with the native vault. Run `npm run dev` to preview the interface in a browser at [localhost:1420](http://localhost:1420/). Use the native app to test local vault operations.
 
-To restore from a snapshot, copy `linen-vault.json` and the matching `assets/` directory into a new folder. Keep the original vault intact. Open the new folder with **Choose Folder…**. Linen rebuilds the database when the folder has no existing library tables. If a referenced file is missing, restore the file from your backup and open the folder again.
+## Connect an AI agent
 
-## MCP Server (AI Access)
+Linen includes a local Model Context Protocol (MCP) server. A connected client can list collections, search by color, read metadata, and retrieve supported previews. The server reads the vault path in its configuration.
 
-Build the standalone read-only `linen-mcp` binary:
+1. Open **Profile & settings → AI & MCP** in the Mac app.
+2. Select Claude Desktop, Claude Code, Cursor, Antigravity, or **Other agents** for a client that supports local stdio servers.
+3. Click **Copy config** and merge the `linen` entry into your client's configuration. Follow the restart or approval instructions shown for that client.
+4. In a new chat, try “Find images with a deep blue palette.”
 
-```bash
-export PATH="$HOME/.cargo/bin:$PATH"
-npm run build:mcp
-```
+If you use the development app and the setup can't find the server, run `npm run build:mcp` and click **Retry**. After switching vault folders, copy the updated configuration and reload the client. You can inspect the setup screen in the [browser preview](http://localhost:1420/#mcp) while the dev server is running.
 
-Add the generated config from **Profile & settings -> AI & MCP -> Copy Config** to your MCP client:
+| Tool | Use it to |
+| --- | --- |
+| `get_vault_summary` | Get asset counts, formats, and common colors |
+| `list_collections` | Browse the collection hierarchy |
+| `list_assets` | Filter assets by collection, query, bookmark status, or type |
+| `search_by_color` | Find assets close to a hex color |
+| `get_asset` | Read an asset's metadata and local path |
+| `read_asset_file` | Read supported content, such as an image or video poster |
 
-```json
-{
-  "mcpServers": {
-    "linen": {
-      "command": "/path/to/Linen/src-tauri/target/release/linen-mcp",
-      "args": ["--vault", "/Users/you/Linen Vault"]
-    }
-  }
-}
-```
+## Back up and restore a vault
 
-The configuration points to one vault. After switching folders, copy the updated configuration into your agent and restart it. The browser preview at [AI & MCP](http://localhost:1420/#mcp) shows sample paths when `npm run dev` is running.
+Linen uses `~/Linen Vault` by default. Pick another location with **Profile & settings → Choose Folder…**. The folder holds your media in `assets/`, library data in `vault.db`, and a portable metadata export in `linen-vault.json` when exported.
 
-### Tools
-- `get_vault_summary`: Vault path, asset counts, format breakdown, top palette colors, and collections.
-- `list_collections`: All collections and sub-collections with direct and group asset counts.
-- `list_assets`: Filter by `folder`, `query`, `bookmarked`, `assetType`, `includeTrashed`, `limit`, and `offset`.
-- `search_by_color`: Match assets closest to a target hex color.
-- `get_asset`: Full metadata, source URL, palette, dimensions, and canonical local file path.
-- `read_asset_file`: Returns metadata plus inline image (or video poster) data for vision models, or UTF-8 text for SVG/text files.
+1. Check **Manifest export** in **Profile & settings**. If it says **Pending** or **Never**, choose **Sync Now** and wait for a timestamp. This writes a snapshot to the vault folder.
+2. Back up `linen-vault.json` and the matching `assets/` directory together. The JSON describes your library and references those media files.
+3. To restore, copy both into a new folder and open it with **Choose Folder…**. Linen rebuilds the database when the folder has no existing library tables. If restore reports a missing file, recover it from your backup and try again.
 
-### Resources
-- `linen://vault/summary`
-- `linen://vault/collections`
-- `linen://asset/{id}`
-- `linen://asset/{id}/metadata`
+A failed export leaves committed edits in the local database.
 
-## Running checks and tests
+## Develop and contribute
 
-Run these commands from the project root after installing dependencies. The browser tests use a local Google Chrome installation and simulate the Tauri bridge. Rust tests use temporary vaults.
+Linen uses Tauri, Rust, and SQLite for the desktop vault and React with TypeScript for the interface. Fork the repository to customize it or open an issue to share a bug or idea. [Issues](https://github.com/alwan18/Linen/issues) · [Pull requests](https://github.com/alwan18/Linen/pulls)
 
-```bash
-export PATH="$HOME/.cargo/bin:$PATH"
+Run the checks from the project root after `npm ci`. Browser tests use Google Chrome and simulate the desktop bridge. Rust tests use temporary vaults.
+
+```sh
 npm test
 npm run build
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
+
+## License
+
+Linen is free to use, modify, and share under the [MIT License](LICENSE).

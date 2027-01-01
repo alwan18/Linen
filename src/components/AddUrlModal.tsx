@@ -1,3 +1,4 @@
+import { LinenIcon } from './LinenIcon';
 import React, { useEffect, useRef, useState } from 'react';
 import { PhIcon } from '../icons';
 import { useModalFocusTrap } from '../utils/focusTrap';
@@ -75,13 +76,7 @@ export function AddUrlModal({ defaultFolder, onCapture, onClose }: AddUrlModalPr
           <PhIcon name="x" size={14} />
         </button>
 
-        <div className="capture-emblem-row" aria-hidden="true">
-          <svg width="20" height="20" viewBox="0 0 12 12" fill="none" className="capture-emblem-mark">
-            <path d="M1 11L6 1L11 11H8.25L6 6.37L3.75 11H1Z" fill="currentColor" />
-          </svg>
-          <span className="capture-emblem-dot" />
-          <PhIcon name="link-simple" size={20} className="capture-emblem-link" />
-        </div>
+        <LinenIcon />
 
         <h2 className="capture-title">Import from URL</h2>
         <p className="capture-subtitle">
